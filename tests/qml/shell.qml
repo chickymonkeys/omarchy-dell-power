@@ -119,6 +119,7 @@ ShellRoot {
         fixture.check(c.samplingFlow && c.powerChain.batteryW === 15, "optional aggregate flow available")
         c.setFeature("powerFlow", false, true)
         fixture.check(!c.samplingFlow && c.powerChain === null, "disabling flow clears readings immediately")
+        fixture.check(c.lastPowerChain === null && c.lastPowerChainAt === 0, "disabling flow forgets the last reading too")
         var flowMissing = Object.assign({}, c.status, {capabilities: Object.assign({}, c.status.capabilities, {powerFlow: false})})
         c.updateStatus(JSON.stringify(flowMissing))
         c.setFeature("powerFlow", true, true)

@@ -73,7 +73,7 @@ def prepare(directory, fixture="shell.qml"):
     fixture_status['brightness'] = 500
     fixture_status['brightnessMax'] = 1000
     (root / 'status.json').write_text(json.dumps(fixture_status))
-    (root / 'flags.json').write_text(json.dumps({'actions': fixture in ('actions.qml', 'ui.qml', 'automation.qml'), 'isolated-ownership': fixture.startswith('ipc'), 'source-automation': fixture == 'automation.qml'}))
+    (root / 'flags.json').write_text(json.dumps({'actions': fixture in ('actions.qml', 'ui.qml', 'automation.qml'), 'isolated-ownership': fixture.startswith('ipc'), 'source-automation': fixture == 'automation.qml', 'measure-delay': fixture == 'ui.qml'}))
     if fixture in ('actions.qml', 'automation.qml') or fixture.startswith('ipc'):
         (plugin / 'state.py').rename(plugin / 'real_state.py')
         shutil.copy2(ROOT / 'tests/qml/bridge.py', plugin / 'state.py')
@@ -224,7 +224,9 @@ def run_ui_fixture():
                                       'charge-thresholds', 'charge-protect', 'profile'} for c in commands)
         destination = Path('/tmp/dell-power-ui-review')
         destination.mkdir(exist_ok=True)
-        for name in ('main.png', 'main-history.png', 'main-expanded.png', 'main-optional.png', 'settings.png', 'settings-policies.png', 'settings-advanced.png'):
+        for name in ('main.png', 'main-history.png', 'main-limit-preview.png', 'main-custom.png', 'main-expanded.png', 'main-everything.png', 'main-optional.png', 'main-alienware.png',
+                     'main-alienware-thermal.png', 'main-battery.png', 'main-setup.png',
+                     'settings.png', 'settings-policies.png', 'settings-advanced.png'):
             shutil.copy2(root / name, destination / name)
         print('Rendered UI checks passed: ' + str(len(evidence['passed'])) + ' assertions; previews: ' + str(destination))
         for label in evidence['passed']: print('  PASS ' + label)

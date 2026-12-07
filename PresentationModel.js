@@ -49,6 +49,19 @@ function restoreText(before) {
     (before.mode === "Custom" ? " " + thresholdText(before.start, before.end) : "")
   );
 }
+// One line on what a charge mode does, shown under the mode chips for the
+// mode under the pointer or the chosen one. Short enough for one line.
+function chargeModeText(mode, start, end) {
+  if (mode === "Standard") return "Charges to 100% at the normal rate.";
+  if (mode === "Express") return "Charges to 100% as fast as it can.";
+  if (mode === "Adaptive") return "Learns your routine and charges to suit it.";
+  if (mode === "PrimAcUse") return "Mostly plugged in: the firmware picks the ceiling.";
+  if (mode === "Custom")
+    return finite(start) && finite(end)
+      ? "Charges from " + Math.round(start) + "% to " + Math.round(end) + "%. Drag the markers to adjust."
+      : "Charges between your own start and stop levels.";
+  return "";
+}
 function finite(value) {
   return typeof value === "number" && isFinite(value);
 }
@@ -101,6 +114,7 @@ if (typeof module !== "undefined")
     orderedChargeModes: orderedChargeModes,
     thresholdText: thresholdText,
     restoreText: restoreText,
+    chargeModeText: chargeModeText,
     numberText: numberText,
     rateText: rateText,
     energyText: energyText,

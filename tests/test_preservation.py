@@ -47,7 +47,6 @@ class BaselinePreservation(unittest.TestCase):
             "FanRow",
             "TempTile",
             "BoostSlider",
-            "DellToggle",
             "FlowArrow",
             "FlowNode",
             "InfoPair",
@@ -106,9 +105,12 @@ class BaselinePreservation(unittest.TestCase):
             "pct / root.chargeLimitStep",
             "Model.DELL_GAP",
             "setThresholds",
-            'mode !== "Custom"',
-            'mode === "Custom" ? 1 : 0.6',
-            "inactive (mode",
+            'mode === "Custom"',
+            # Outside Custom the limit stays draggable, shown as a faint
+            # preview while the pointer is on the bar.
+            "barMouse.containsMouse ? 0.5 : 0",
+            "opacity: batteryBar.limitOpacity",
+            "Drag a marker to charge from",
         ):
             self.assertIn(interaction, self.panel)
         self.assertIn("chargingPaused", self.panel)
@@ -134,11 +136,14 @@ class BaselinePreservation(unittest.TestCase):
 
     def test_usb_and_power_flow_presentation_are_retained(self):
         for interaction in (
-            "USB PowerShare",
-            "Type-C 7.5 W",
-            "Type-C 15 W",
+            # USB options live in a summary row: a PowerShare switch and the
+            # Type-C 7.5 W / 15 W choice.
+            "PowerShare: charge devices while off",
+            "ToggleSwitch",
+            "Type-C output",
+            'model: ["7.5W", "15W"]',
             "setUsbPowerShare()",
-            'setDellTypeCPower("15W")',
+            "setDellTypeCPower(modelData)",
             "sourceNode",
             "componentsNode",
             "batteryNode",
@@ -153,7 +158,11 @@ class BaselinePreservation(unittest.TestCase):
         ):
             self.assertIn(interaction, self.panel)
         self.assertIn('text: "POWER FLOW"', self.panel)
-        self.assertIn('hint: "Estimates"', self.panel)
+        self.assertIn('"Estimates"', self.panel)
+        # Shown at its full size from the moment the panel opens, holding the
+        # last recent reading until the helper's next one lands.
+        self.assertIn("visible: root.flowShown", self.panel)
+        self.assertIn("lastPowerChain", self.panel)
         self.assertIn("Presentation.capacityText(root.basicBattery", self.panel)
         self.assertIn("Presentation.rateText(root.basicBattery.rateW)", self.panel)
 

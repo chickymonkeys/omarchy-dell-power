@@ -68,6 +68,19 @@ Panel {
   property string pendingProfile: ""
   property string pendingCharge: ""
   property string pendingThermal: ""
+  // The one summary row open below the controls; opening another closes it,
+  // so optional readings never stack into a wall.
+  property string openSection: ""
+  // The charge mode under the pointer, described in place of a tooltip.
+  property string hoveredCharge: ""
+  // How far row highlights reach past the content edge, into the card's
+  // padding, so row text stays flush with everything else.
+  readonly property real rowBleed: Style.space(8)
+  readonly property bool customActive: dellStatus !== null && dellStatus.mode === "Custom"
+  // On, but held back: another service owns the profiles, or a requirement,
+  // a setting or the hardware stands in the way. Only then does it need words.
+  readonly property bool policiesPaused: !!(powerController && policiesOn
+    && (powerController.ownership.conflict || !powerController.ownership.known || powerController.policyAttention))
 
   function capability(name) {
     return !!(powerController && powerController.helperCompatible && powerController.status && powerController.status.capabilities && powerController.status.capabilities[name])
@@ -162,6 +175,11 @@ Panel {
   readonly property color batteryFillColor: {
     return root.bar ? root.bar.foreground : Commons.Color.foreground
   }
+  // The bar's colour and font, safe to read once the bar has gone: the shell
+  // tears widgets down after their bar, and the flow runs rebuild their dots
+  // whenever their width changes, even then.
+  readonly property color ink: root.bar ? root.bar.foreground : Commons.Color.foreground
+  readonly property string inkFont: root.bar ? root.bar.fontFamily : Style.font.family
 
   // Cute agent-flavored phrases shown in the hero status line, rotated on a
   // timer so the panel feels alive when current is flowing (either direction).
@@ -271,11 +289,8 @@ Panel {
   }
 
   function thresholdTickText() {
-    var txt = "Charge limit: " + effStart() + "% → " + effEnd() + "%"
-    if (dellStatus === null || dellStatus.mode !== "Custom") {
-      txt += " — inactive (mode " + (dellStatus ? dellStatus.mode : "?") + "). Drag a marker to apply."
-    }
-    return txt
+    if (customActive) return "Charges from " + effStart() + "% to " + effEnd() + "%"
+    return "Drag a marker to charge from " + effStart() + "% to " + effEnd() + "% (Custom)"
   }
 
   // ---------- Time left / to full / to limit ----------
@@ -307,9 +322,26 @@ Panel {
 
   // ---------- Power flow chain ----------
 
+  // The flow shows from the moment the panel opens, at its full size. The
+  // helper measures for about a second, so until its reading lands the
+  // tiles show the last one, dimmed, if it is under five minutes old and
+  // the laptop is still on the same power; otherwise dashes.
+  readonly property bool flowShown: !!(powerController && powerController.flowAvailable)
+  property var heldChain: null
+  readonly property var flowChain: powerChain ? powerChain
+    : (heldChain && (heldChain.source === "battery") === UPower.onBattery ? heldChain : null)
+  readonly property bool flowHeld: powerChain === null && flowChain !== null
+  readonly property bool flowOnBattery: flowChain ? flowChain.source === "battery" : UPower.onBattery
+  onPowerChainChanged: if (powerChain) heldChain = null
+  onFlowShownChanged: if (!flowShown) heldChain = null
+  function holdLastFlow() {
+    var c = powerController
+    heldChain = c && c.lastPowerChain && Date.now() - c.lastPowerChainAt < 5 * 60 * 1000 ? c.lastPowerChain : null
+  }
+
   function sourceIcon() {
-    if (!powerChain) return "\uf1e6"
-    if (powerChain.source === "typec") return "\uf287"
+    if (!flowChain) return "\uf1e6"
+    if (flowChain.source === "typec") return "\uf287"
     return "\uf1e6"
   }
 
@@ -329,11 +361,11 @@ Panel {
   // convention as signedWatt). One decimal on the amps: two overflow the
   // third-width tile when the minus sign shows up.
   function batterySubText() {
-    if (!powerChain) return ""
+    if (!flowChain) return ""
     var parts = []
-    if (powerChain.packV !== null) parts.push(powerChain.packV.toFixed(2) + " V")
-    if (powerChain.packA !== null) {
-      var a = powerChain.packA
+    if (flowChain.packV !== null) parts.push(flowChain.packV.toFixed(2) + " V")
+    if (flowChain.packA !== null) {
+      var a = flowChain.packA
       var sign = a > 0.005 ? "+" : (a < -0.005 ? "−" : "")
       parts.push(sign + Math.abs(a).toFixed(1) + " A")
     }
@@ -341,14 +373,30 @@ Panel {
   }
 
   function sourceFlowDir() {
-    if (!powerChain) return "none"
-    return powerChain.source === "battery" ? "none" : "right"
+    if (!flowChain) return "none"
+    return flowChain.source === "battery" ? "none" : "right"
+  }
+
+  // The Components tile's breakdown. iGPU and RAM only where the CPU
+  // reports them (an iGPU domain, RAPL dram): without the iGPU the package
+  // total cannot be split, and without dram memory is part of "Other".
+  readonly property var flowRows: {
+    var c = flowChain
+    var split = !!(c && c.igpuW !== null)
+    var list = [{
+      label: split ? "CPU" : "CPU package",
+      value: c && c.cpuW !== null ? plainWatt(c.cpuW - (split ? c.igpuW : 0)) : "—"
+    }]
+    if (split) list.push({ label: "iGPU", value: plainWatt(c.igpuW) })
+    if (c && c.ramW !== null) list.push({ label: "RAM", value: plainWatt(c.ramW) })
+    list.push({ label: "Other", value: c ? plainWatt(c.screenW) : "—" })
+    return list
   }
 
   function batteryFlowDir() {
-    if (!powerChain || powerChain.batteryW === null) return "none"
-    if (powerChain.batteryW > 0.5) return "right"
-    if (powerChain.batteryW < -0.5) return "left"
+    if (!flowChain || flowChain.batteryW === null) return "none"
+    if (flowChain.batteryW > 0.5) return "right"
+    if (flowChain.batteryW < -0.5) return "left"
     return "none"
   }
 
@@ -360,6 +408,10 @@ Panel {
   readonly property bool historyReady: usageHistory !== null && batteryPresent
   readonly property var usage: Model.usageChart(usageHistory ? usageHistory.hours : null,
     usageHistory ? usageHistory.at : 0, Math.round(batteryFraction * 1000) / 10)
+  function historySummary() {
+    if (usage.measured === 0) return "Nothing recorded"
+    return Model.usageDurationText(usage.screen) + " screen on · " + Math.round(usage.used) + "% used"
+  }
 
   // ---------- Collapsed-row summaries ----------
 
@@ -381,10 +433,18 @@ Panel {
   }
   function policySummary() {
     if (!powerController || !policiesOn) return "Off"
-    return powerController.ownership.conflict || !powerController.ownership.known ? "Paused" : "On"
+    return policiesPaused ? "Paused" : "On"
+  }
+  function usbSummary() {
+    var parts = []
+    if (usbPowerShareReady) parts.push("PowerShare " + (dellStatus.usbPowerShare === "Enabled" ? "on" : "off"))
+    if (typeCPowerReady) parts.push("Type-C " + String(dellStatus.typeCPower).replace("W", " W"))
+    return parts.join(" · ")
   }
 
   onOpenedChanged: {
+    if (opened) holdLastFlow()
+    else heldChain = null
     if (powerController) powerController.setPanelOpen(panelToken, opened)
     if (!opened) { featuresOpen = false; previewStart = -1; previewEnd = -1; draggingStart = false; draggingStop = false }
     if (opened) {
@@ -457,7 +517,7 @@ Panel {
     id: phraseSwap
     PropertyAnimation {
       target: heroStatus; property: "opacity"
-      to: 0.0; duration: 180; easing.type: Easing.OutQuad
+      to: 0.0; duration: Style.duration(150); easing.type: Easing.OutCubic
     }
     ScriptAction {
       script: {
@@ -467,7 +527,7 @@ Panel {
     }
     PropertyAnimation {
       target: heroStatus; property: "opacity"
-      to: 1.0; duration: 260; easing.type: Easing.InQuad
+      to: 1.0; duration: Style.duration(200); easing.type: Easing.OutCubic
     }
   }
 
@@ -551,6 +611,10 @@ Panel {
         id: panelScroll
         objectName: "panelScroll"
         anchors.fill: parent
+        // Reach into the card padding so row highlights can bleed past the
+        // content edge; the column below steps back in by the same amount.
+        anchors.leftMargin: -root.rowBleed
+        anchors.rightMargin: -root.rowBleed
         clip: true
         contentWidth: width
         contentHeight: column.implicitHeight
@@ -564,8 +628,9 @@ Panel {
         anchors.left: parent.left
         anchors.right: parent.right
         anchors.top: parent.top
+        anchors.leftMargin: root.rowBleed
         // Leave the scroll indicator its own gutter instead of drawing over controls.
-        anchors.rightMargin: panelScroll.scrollable ? Style.space(10) : 0
+        anchors.rightMargin: root.rowBleed + (panelScroll.scrollable ? Style.space(10) : 0)
         spacing: Style.space(14)
 
         FeaturesPage {
@@ -597,7 +662,7 @@ Panel {
             anchors.left: parent.left
             anchors.verticalCenter: parent.verticalCenter
 
-            Behavior on color { ColorAnimation { duration: 200 } }
+            Behavior on color { ColorAnimation { duration: Style.duration(200) } }
           }
 
           Column {
@@ -644,7 +709,7 @@ Panel {
             anchors.right: parent.right
             anchors.verticalCenter: parent.verticalCenter
 
-            Behavior on color { ColorAnimation { duration: 200 } }
+            Behavior on color { ColorAnimation { duration: Style.duration(200) } }
           }
         }
 
@@ -654,26 +719,37 @@ Panel {
         // the threshold — the helper switches the charge mode to Custom
         // automatically, so a dimmed (inactive) zone comes alive on first drag.
         Item {
+          id: batteryBar
           width: parent.width
           implicitHeight: Style.space(12)
+          // The limit is drawn where it means something: always in Custom,
+          // and as a faint preview while the pointer is on the bar, since
+          // dragging a marker there switches to Custom.
+          readonly property real limitOpacity: !root.dellThresholdsReady ? 0
+            : (root.customActive || root.draggingStart || root.draggingStop ? 1
+              : (barMouse.containsMouse ? 0.5 : 0))
 
           Rectangle {
             id: barTrack
-            anchors.fill: parent
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.verticalCenter: parent.verticalCenter
+            height: Style.space(8)
             radius: height / 2
             color: Qt.rgba(root.bar.foreground.r, root.bar.foreground.g, root.bar.foreground.b, 0.12)
           }
 
           Rectangle {
             id: thresholdZone
-            visible: root.dellThresholdsReady
             x: barTrack.width * root.effStart() / 100
             width: Math.max(0, barTrack.width * (root.effEnd() - root.effStart()) / 100)
             anchors.verticalCenter: barTrack.verticalCenter
             height: barTrack.height
             radius: barTrack.radius
             color: Qt.rgba(Commons.Color.accent.r, Commons.Color.accent.g, Commons.Color.accent.b, 0.22)
-            opacity: root.dellStatus !== null && root.dellStatus.mode === "Custom" ? 1 : 0.6
+            visible: opacity > 0
+            opacity: batteryBar.limitOpacity
+            Behavior on opacity { NumberAnimation { duration: Style.duration(160); easing.type: Easing.OutCubic } }
           }
 
           Rectangle {
@@ -685,47 +761,52 @@ Panel {
             color: root.batteryFillColor
             width: Math.max(barTrack.height, barTrack.width * root.batteryFraction)
 
-            Behavior on width { NumberAnimation { duration: 320; easing.type: Easing.OutCubic } }
-            Behavior on color { ColorAnimation { duration: 220 } }
+            Behavior on width { NumberAnimation { duration: Style.duration(320); easing.type: Easing.OutCubic } }
+            Behavior on color { ColorAnimation { duration: Style.duration(220) } }
 
             // Subtle pulse while charging — visible signal that energy is flowing in.
             SequentialAnimation on opacity {
-              running: root.charging && !root.fullyCharged && root.opened
+              running: root.charging && !root.fullyCharged && root.opened && !Style.reduceMotion
               loops: Animation.Infinite
               alwaysRunToEnd: true
-              NumberAnimation { from: 1.0; to: 0.55; duration: 950; easing.type: Easing.InOutSine }
-              NumberAnimation { from: 0.55; to: 1.0; duration: 950; easing.type: Easing.InOutSine }
+              NumberAnimation { from: 1.0; to: 0.55; duration: Style.duration(950); easing.type: Easing.InOutSine }
+              NumberAnimation { from: 0.55; to: 1.0; duration: Style.duration(950); easing.type: Easing.InOutSine }
             }
           }
 
           Rectangle {
             id: startTick
-            visible: root.dellThresholdsReady
-            x: barTrack.width * root.effStart() / 100 - 2.5
-            width: 5
-            height: barTrack.height + Style.space(9)
+            visible: opacity > 0
+            width: Math.max(2, Style.space(3))
+            x: Math.round(barTrack.width * root.effStart() / 100 - width / 2)
+            height: barTrack.height + Style.space(8)
             anchors.verticalCenter: barTrack.verticalCenter
-            radius: 2.5
+            radius: width / 2
             color: Commons.Color.accent
-            opacity: root.dellStatus !== null && root.dellStatus.mode === "Custom" ? 1 : 0.55
+            opacity: batteryBar.limitOpacity
+            Behavior on opacity { NumberAnimation { duration: Style.duration(160); easing.type: Easing.OutCubic } }
           }
 
           Rectangle {
             id: stopTick
-            visible: root.dellThresholdsReady
-            x: barTrack.width * root.effEnd() / 100 - 2.5
-            width: 5
-            height: barTrack.height + Style.space(9)
+            objectName: "stopTick"
+            visible: opacity > 0
+            width: Math.max(2, Style.space(3))
+            x: Math.round(barTrack.width * root.effEnd() / 100 - width / 2)
+            height: barTrack.height + Style.space(8)
             anchors.verticalCenter: barTrack.verticalCenter
-            radius: 2.5
+            radius: width / 2
             color: Commons.Color.accent
-            opacity: root.dellStatus !== null && root.dellStatus.mode === "Custom" ? 1 : 0.55
+            opacity: batteryBar.limitOpacity
+            Behavior on opacity { NumberAnimation { duration: Style.duration(160); easing.type: Easing.OutCubic } }
           }
 
           MouseArea {
             id: barMouse
             objectName: "thresholdMouse"
             anchors.fill: parent
+            anchors.topMargin: -Style.space(6)
+            anchors.bottomMargin: -Style.space(6)
             hoverEnabled: true
             // Keep the pointer while dragging a marker inside the scrollable panel.
             preventStealing: root.draggingStart || root.draggingStop
@@ -745,8 +826,8 @@ Panel {
               if (root.draggingStart || root.draggingStop) {
                 hoverTick = root.draggingStop ? "end" : "start"
                 hoverText = root.draggingStop
-                  ? "Charge stop: " + root.effEnd() + " %"
-                  : "Charge start: " + root.effStart() + " %"
+                  ? "Stops charging at " + root.effEnd() + "%"
+                  : "Starts charging at " + root.effStart() + "%"
                 return
               }
               if (!containsMouse) {
@@ -757,10 +838,10 @@ Panel {
               var t = tickNear(mouseX)
               if (t === "end") {
                 hoverTick = "end"
-                hoverText = "Charge stop: " + root.effEnd() + " %"
+                hoverText = "Stops charging at " + root.effEnd() + "%"
               } else if (t === "start") {
                 hoverTick = "start"
-                hoverText = "Charge start: " + root.effStart() + " %"
+                hoverText = "Starts charging at " + root.effStart() + "%"
               } else if (root.dellThresholdsReady) {
                 hoverTick = ""
                 hoverText = root.thresholdTickText()
@@ -828,7 +909,7 @@ Panel {
             id: thresholdTip
             visible: barMouse.hoverText !== ""
             z: 5
-            y: -height - Style.space(4)
+            y: -height - Style.space(6)
             x: {
               var tickPct = barMouse.hoverTick === "start" ? root.effStart()
                 : barMouse.hoverTick === "end" ? root.effEnd()
@@ -922,26 +1003,379 @@ Panel {
           }
         }
 
-        // ---------- Battery history: the last 24 hours ----------
-        // Omarchy's own chart, drawn from the tallies its battery service saves.
+        // ---------- Power profile picker ----------
         PanelSeparator {
           foreground: root.bar.foreground
-          visible: root.historyReady
+          visible: root.profilesReady || root.thermalReady
         }
 
         Column {
-          id: usageSection
-          objectName: "historySection"
           width: parent.width
           spacing: Style.space(10)
+          visible: root.profilesReady || root.thermalReady
+
+          SectionHeader {
+            visible: root.profilesReady
+            text: "POWER PROFILE"
+            hint: root.sectionHint("systemProfiles", root.pendingProfile, ["systemProfiles"])
+          }
+
+          Column {
+            width: parent.width
+            spacing: Style.space(4)
+
+            Row {
+              id: profileRow
+              width: parent.width
+              spacing: Style.space(6)
+              visible: root.profilesReady
+
+              // Whole pixels, the last chip taking the remainder, so every
+              // border lands on a pixel and the row ends flush.
+              function cellWidth(i) {
+                var n = Math.max(1, root.profiles.length)
+                var base = Math.floor((width - spacing * (n - 1)) / n)
+                return i === n - 1 ? width - (n - 1) * (base + spacing) : base
+              }
+
+              // Counted rather than listed: delegates keep their place and hover
+              // state when the controller republishes the same profiles.
+              Repeater {
+                model: root.profiles.length
+                Button {
+                  required property int index
+                  readonly property string modelData: root.profiles[index] || ""
+                  objectName: "profile-" + modelData
+                  width: profileRow.cellWidth(index)
+                  iconText: root.profileIcon(modelData)
+                  iconSize: Style.font.title
+                  text: modelData.charAt(0).toUpperCase() + modelData.slice(1)
+                  fontSize: Style.font.bodySmall
+                  foreground: root.bar.foreground
+                  fontFamily: root.bar.fontFamily
+                  horizontalPadding: Style.spacing.controlPaddingX
+                  verticalPadding: Style.spacing.controlPaddingY + Style.space(2)
+                  bordered: true
+                  enabled: root.featureEnabled("systemProfiles")
+                  opacity: enabled ? 1 : 0.5
+                  active: root.shownProfile === modelData
+                  hasCursor: root.cursorActive && root.profileIndex === index
+                  onClicked: root.setProfile(modelData)
+                  onHovered: function(h) {
+                    if (h) {
+                      root.cursorActive = true
+                      root.profileIndex = index
+                    }
+                  }
+                }
+              }
+            }
+
+            // Thermal mode (firmware modes power-profiles-daemon cannot reach)
+            MoreRow {
+              objectName: "thermalSection"
+              title: root.brand + " Thermal Mode"
+              summary: root.featureEnabled("thermal")
+                ? Model.thermalLabel(root.thermalMode) + (root.profilesLinked && root.profilesReady ? " · Linked" : "")
+                : "Off in settings"
+              visible: root.thermalReady
+
+              ChoiceFlow {
+                id: thermalGrid
+                columns: 2
+                count: root.thermalModes.length
+
+                Repeater {
+                  model: root.thermalModes.length
+                  Button {
+                    required property int index
+                    readonly property string modelData: root.thermalModes[index] || ""
+                    width: thermalGrid.cellWidth(index)
+                    iconText: Model.thermalIcon(String(modelData))
+                    // A step lighter than the profile chips above: a refinement.
+                    iconSize: Style.font.body
+                    text: Model.thermalLabel(String(modelData))
+                    fontSize: Style.font.bodySmall
+                    foreground: root.bar.foreground
+                    fontFamily: root.bar.fontFamily
+                    horizontalPadding: Style.spacing.controlPaddingX
+                    verticalPadding: Style.spacing.controlPaddingY
+                    bordered: true
+                    enabled: root.featureEnabled("thermal")
+                    opacity: enabled ? 1 : 0.5
+                    active: root.thermalMode === modelData
+                    tooltipText: Model.thermalTip(String(modelData))
+                    onClicked: root.setThermalProfile(String(modelData))
+                  }
+                }
+              }
+              Caption {
+                visible: root.profilesLinked && root.profilesReady
+                text: "Linked: also sets the matching power profile."
+              }
+            }
+          }
+        }
+
+        // ---------- Setup hint (helper not installed yet) ----------
+        PanelSeparator {
+          foreground: root.bar.foreground
+          visible: root.helperMissing
+        }
+
+        Column {
+          width: parent.width
+          spacing: Style.space(6)
+          visible: root.helperMissing
+
+          PanelSectionHeader {
+            text: root.brand.toUpperCase() + " SETUP"
+            foreground: root.bar.foreground
+            fontFamily: root.bar.fontFamily
+          }
+
+          Text {
+            width: parent.width
+            wrapMode: Text.WordWrap
+            textFormat: Text.PlainText
+            text: powerController && powerController.helperOutdated
+              ? "The system helper needs an update for this version — run this once in a terminal:"
+              : "Charge modes, thresholds, USB options and power flow need the system helper — run this once in a terminal:"
+            color: Qt.darker(root.bar.foreground, 1.4)
+            font.family: root.bar.fontFamily
+            font.pixelSize: Style.font.caption
+          }
+
+          Rectangle {
+            width: parent.width
+            implicitHeight: setupCmdText.implicitHeight + Style.space(10)
+            radius: Math.max(2, Style.cornerRadius)
+            color: "transparent"
+            border.width: 1
+            border.color: Qt.rgba(root.bar.foreground.r, root.bar.foreground.g, root.bar.foreground.b, setupCmdMouse.containsMouse ? 0.6 : 0.3)
+
+            Text {
+              id: setupCmdText
+              anchors.centerIn: parent
+              width: parent.width - Style.space(10)
+              wrapMode: Text.WrapAnywhere
+              textFormat: Text.PlainText
+              text: root.setupCopied ? "Copied — paste it in a terminal" : root.setupCommand
+              color: root.bar.foreground
+              opacity: root.setupCopied ? 0.6 : 1
+              font.family: root.bar.fontFamily
+              font.pixelSize: Style.font.caption
+            }
+
+            MouseArea {
+              id: setupCmdMouse
+              anchors.fill: parent
+              hoverEnabled: true
+              cursorShape: Qt.PointingHandCursor
+              onClicked: if (!setupCopyProc.running) setupCopyProc.running = true
+            }
+          }
+        }
+
+        // ---------- Dell charge mode ----------
+        PanelSeparator {
+          foreground: root.bar.foreground
+          visible: root.dellWmiReady
+        }
+
+        Column {
+          objectName: "chargeSection"
+          width: parent.width
+          spacing: Style.space(10)
+          visible: root.dellWmiReady
+
+          SectionHeader {
+            id: chargeHeader
+            text: "CHARGE MODE"
+            hint: root.sectionHint("charging", root.pendingCharge, ["charging", "thresholds"])
+
+            // Primarily AC keeps what it replaced. Undoing it is the section's
+            // one secondary action, so it sits on the header line, where the
+            // status hint would be; while something applies, the hint wins.
+            Button {
+              objectName: "restoreProtection"
+              anchors.right: parent.right
+              // Text flush with the content edge; the hover fill takes the bleed.
+              anchors.rightMargin: -horizontalPadding
+              anchors.verticalCenter: parent.verticalCenter
+              horizontalPadding: Style.space(6)
+              verticalPadding: Style.space(2)
+              visible: chargeHeader.hint === "" && !!(root.powerController && root.powerController.protectionSnapshot)
+              iconText: "\uf0e2"
+              iconSize: Style.font.caption
+              text: Presentation.restoreText(root.powerController && root.powerController.protectionSnapshot
+                ? root.powerController.protectionSnapshot.before : null)
+              fontSize: Style.font.caption
+              enabled: !root.dellBusy && root.powerController && root.powerController.helperCompatible
+              foreground: root.bar.foreground
+              fontFamily: root.bar.fontFamily
+              onClicked: root.powerController.restoreProtection()
+            }
+          }
+
+          Row {
+            id: modeRow
+            width: parent.width
+            spacing: Style.space(6)
+
+            function cellWidth(i) {
+              var n = Math.max(1, root.chargeModes.length)
+              var base = Math.floor((width - spacing * (n - 1)) / n)
+              return i === n - 1 ? width - (n - 1) * (base + spacing) : base
+            }
+
+            Repeater {
+              model: root.chargeModes.length
+              Button {
+                required property int index
+                readonly property string modelData: root.chargeModes[index] || ""
+                objectName: "charge-" + modelData
+                width: modeRow.cellWidth(index)
+                text: modelData === "PrimAcUse" ? "AC" : modelData
+                fontSize: Style.font.bodySmall
+                foreground: root.bar.foreground
+                fontFamily: root.bar.fontFamily
+                // Five across: room for the label rather than for padding.
+                horizontalPadding: Style.space(4)
+                verticalPadding: Style.spacing.controlPaddingY + Style.space(2)
+                bordered: true
+                enabled: root.featureEnabled("charging")
+                opacity: enabled ? 1 : 0.5
+                active: root.chargeMode === modelData
+                onClicked: root.chooseChargeMode(modelData)
+                onHovered: function(h) {
+                  if (h) root.hoveredCharge = modelData
+                  else if (root.hoveredCharge === modelData) root.hoveredCharge = ""
+                }
+              }
+            }
+          }
+
+          // What the mode under the pointer does, or else the chosen one, in
+          // a fixed line so its meaning never hides behind a tooltip.
+          Caption {
+            objectName: "chargeModeCaption"
+            visible: text !== ""
+            text: Presentation.chargeModeText(root.hoveredCharge || root.chargeMode,
+              root.dellThresholdsReady ? root.effStart() : null, root.dellThresholdsReady ? root.effEnd() : null)
+          }
+        }
+
+        // ---------- Power flow chain ----------
+        // At its full size from the moment the panel opens, so nothing
+        // below moves when the first reading lands (see flowChain).
+        PanelSeparator {
+          foreground: root.ink
+          visible: root.flowShown
+        }
+
+        Column {
+          id: flowSection
+          objectName: "flowSection"
+          width: parent.width
+          spacing: Style.space(10)
+          visible: root.flowShown
+
+          // Adapter, "Other" and the totals are inferred, so the section
+          // says so; while the helper measures it says that instead.
+          SectionHeader {
+            text: "POWER FLOW"
+            hint: root.powerChain ? "Estimates" : "Measuring…"
+          }
+
+          Row {
+            id: flowRow
+            width: parent.width
+            spacing: Style.space(4)
+
+            readonly property real arrowWidth: Style.space(14)
+            readonly property real nodeWidth: Math.floor((width - arrowWidth * 2 - spacing * 4) / 3)
+            // The three tiles share one height (the battery's sub-line sets
+            // it); only an open breakdown makes Components taller.
+            readonly property real tileHeight: Math.max(sourceNode.baseHeight, componentsNode.baseHeight, batteryNode.baseHeight)
+
+            // Source: always on the left. Shows the power provided by the
+            // adapter (psys + battery charge).
+            FlowNode {
+              id: sourceNode
+              objectName: "flowSource"
+              width: flowRow.nodeWidth
+              minHeight: flowRow.tileHeight
+              held: root.flowHeld
+              dimmed: root.flowOnBattery
+              iconText: root.sourceIcon()
+              title: root.flowChain && root.flowChain.source === "typec" ? "USB-C" : "AC"
+              value: root.flowOnBattery ? "unplugged" : (root.flowChain ? root.plainWatt(root.flowChain.adapterW) : "—")
+            }
+
+            FlowArrow {
+              dir: root.sourceFlowDir()
+              height: flowRow.tileHeight
+            }
+
+            // Components: icon + total; the breakdown opens under the "+".
+            FlowNode {
+              id: componentsNode
+              objectName: "flowComponents"
+              width: flowRow.nodeWidth
+              minHeight: flowRow.tileHeight
+              held: root.flowHeld
+              iconText: "\uf2db"
+              title: "Components"
+              value: root.flowChain ? root.plainWatt(root.flowChain.componentsW) : "—"
+              collapsible: true
+              rows: root.flowRows
+            }
+
+            FlowArrow {
+              dir: root.batteryFlowDir()
+              height: flowRow.tileHeight
+            }
+
+            // Battery: always on the right. + in, − out.
+            FlowNode {
+              id: batteryNode
+              objectName: "flowBattery"
+              width: flowRow.nodeWidth
+              minHeight: flowRow.tileHeight
+              held: root.flowHeld
+              iconText: "\uf241"
+              title: "Battery"
+              value: root.flowChain ? root.signedWatt(root.flowChain.batteryW) : "—"
+              sub: root.batterySubText()
+              hasSub: true
+            }
+          }
+        }
+
+        // ---------- Everything else: one summary line each until opened ----------
+        PanelSeparator { foreground: root.bar.foreground }
+
+        Column {
+          objectName: "moreList"
+          width: parent.width
+          spacing: 0
+
+        // ---------- Battery history: the last 24 hours, on demand ----------
+        // Omarchy's own chart, drawn from the tallies its battery service
+        // saves. A look back rather than a reading of now, so its line
+        // carries the day's totals and the chart opens below it.
+        MoreRow {
+          id: usageSection
+          objectName: "historySection"
+          title: "Battery History"
+          summary: root.historySummary()
           visible: root.historyReady
 
           readonly property bool empty: root.usage.measured === 0
           readonly property int hoveredIndex: chartMouse.containsMouse
             ? Math.max(0, Math.min(23, Math.floor(chartMouse.mouseX / usageChart.slot))) : -1
           readonly property var hovered: hoveredIndex >= 0 ? root.usage.columns[hoveredIndex] : null
-
-          SectionHeader { text: "BATTERY HISTORY" }
 
           Caption {
             visible: usageSection.empty
@@ -1031,427 +1465,14 @@ Panel {
                 : ""
             }
           }
-
-          Row {
-            visible: !usageSection.empty
-            width: parent.width
-            spacing: Style.space(20)
-
-            InfoPair {
-              objectName: "screenOnStat"
-              width: (parent.width - parent.spacing) / 2
-              label: "Screen on (24h)"
-              value: Model.usageDurationText(root.usage.screen)
-            }
-
-            InfoPair {
-              objectName: "usedStat"
-              width: (parent.width - parent.spacing) / 2
-              label: "Used (24h)"
-              value: Math.round(root.usage.used) + "%"
-            }
-          }
-        }
-
-        // ---------- Power profile picker ----------
-        PanelSeparator {
-          foreground: root.bar.foreground
-          visible: root.profilesReady
-        }
-
-        Column {
-          width: parent.width
-          spacing: Style.space(10)
-          visible: root.profilesReady
-
-          SectionHeader {
-            text: "POWER PROFILE"
-            hint: root.sectionHint("systemProfiles", root.pendingProfile, ["systemProfiles"])
-          }
-
-          Row {
-            id: profileRow
-            width: parent.width
-            spacing: Style.space(6)
-
-            readonly property real cellWidth: root.profiles.length > 0
-              ? (width - spacing * (root.profiles.length - 1)) / root.profiles.length
-              : 0
-
-            // Counted rather than listed: delegates keep their place and hover
-            // state when the controller republishes the same profiles.
-            Repeater {
-              model: root.profiles.length
-              Button {
-                required property int index
-                readonly property string modelData: root.profiles[index] || ""
-                objectName: "profile-" + modelData
-                width: profileRow.cellWidth
-                iconText: root.profileIcon(modelData)
-                iconSize: Style.font.title
-                text: modelData.charAt(0).toUpperCase() + modelData.slice(1)
-                fontSize: Style.font.bodySmall
-                foreground: root.bar.foreground
-                fontFamily: root.bar.fontFamily
-                horizontalPadding: Style.spacing.controlPaddingX
-                verticalPadding: Style.spacing.controlPaddingY + Style.space(2)
-                bordered: true
-                enabled: root.featureEnabled("systemProfiles")
-                opacity: enabled ? 1 : 0.5
-                active: root.shownProfile === modelData
-                hasCursor: root.cursorActive && root.profileIndex === index
-                onClicked: root.setProfile(modelData)
-                onHovered: function(h) {
-                  if (h) {
-                    root.cursorActive = true
-                    root.profileIndex = index
-                  }
-                }
-              }
-            }
-          }
-        }
-
-        // ---------- Setup hint (helper not installed yet) ----------
-        PanelSeparator {
-          foreground: root.bar.foreground
-          visible: root.helperMissing
-        }
-
-        Column {
-          width: parent.width
-          spacing: Style.space(6)
-          visible: root.helperMissing
-
-          PanelSectionHeader {
-            text: root.brand.toUpperCase() + " SETUP"
-            foreground: root.bar.foreground
-            fontFamily: root.bar.fontFamily
-          }
-
-          Text {
-            width: parent.width
-            wrapMode: Text.WordWrap
-            textFormat: Text.PlainText
-            text: powerController && powerController.helperOutdated
-              ? "The system helper needs an update for this version — run this once in a terminal:"
-              : "Charge modes, thresholds, USB options and power flow need the system helper — run this once in a terminal:"
-            color: Qt.darker(root.bar.foreground, 1.4)
-            font.family: root.bar.fontFamily
-            font.pixelSize: Style.font.caption
-          }
-
-          Rectangle {
-            width: parent.width
-            implicitHeight: setupCmdText.implicitHeight + Style.space(10)
-            radius: Math.max(2, Style.cornerRadius)
-            color: "transparent"
-            border.width: 1
-            border.color: Qt.rgba(root.bar.foreground.r, root.bar.foreground.g, root.bar.foreground.b, setupCmdMouse.containsMouse ? 0.6 : 0.3)
-
-            Text {
-              id: setupCmdText
-              anchors.centerIn: parent
-              width: parent.width - Style.space(10)
-              wrapMode: Text.WrapAnywhere
-              textFormat: Text.PlainText
-              text: root.setupCopied ? "Copied — paste it in a terminal" : root.setupCommand
-              color: root.bar.foreground
-              opacity: root.setupCopied ? 0.6 : 1
-              font.family: root.bar.fontFamily
-              font.pixelSize: Style.font.caption
-            }
-
-            MouseArea {
-              id: setupCmdMouse
-              anchors.fill: parent
-              hoverEnabled: true
-              cursorShape: Qt.PointingHandCursor
-              onClicked: if (!setupCopyProc.running) setupCopyProc.running = true
-            }
-          }
-        }
-
-        // ---------- Power flow chain ----------
-        PanelSeparator {
-          foreground: root.bar.foreground
-          visible: root.powerChain !== null
-        }
-
-        Column {
-          objectName: "flowSection"
-          width: parent.width
-          spacing: Style.space(10)
-          visible: root.powerChain !== null
-
-          // Adapter, "Other" and the totals are inferred, so the section says so.
-          SectionHeader {
-            text: "POWER FLOW"
-            hint: "Estimates"
-          }
-
-          Row {
-            id: flowRow
-            width: parent.width
-            spacing: Style.space(4)
-
-            readonly property real arrowWidth: Style.space(14)
-            readonly property real nodeWidth: (width - arrowWidth * 2 - spacing * 4) / 3
-
-            // Source: always on the left. Shows the power provided by the
-            // adapter (psys + battery charge).
-            FlowNode {
-              id: sourceNode
-              width: flowRow.nodeWidth
-              dimmed: root.powerChain && root.powerChain.source === "battery"
-              iconText: root.sourceIcon()
-              title: root.powerChain && root.powerChain.source === "typec" ? "USB-C" : "AC"
-              value: root.powerChain && root.powerChain.source !== "battery"
-                ? root.plainWatt(root.powerChain.adapterW)
-                : "unplugged"
-            }
-
-            FlowArrow {
-              dir: root.sourceFlowDir()
-              implicitHeight: Math.max(sourceNode.implicitHeight, batteryNode.implicitHeight)
-            }
-
-            // Components: icon + total; breakdown collapsible via the small "+".
-            FlowNode {
-              id: componentsNode
-              width: flowRow.nodeWidth
-              iconText: ""
-              title: "Components"
-              value: root.powerChain ? root.plainWatt(root.powerChain.componentsW) : "—"
-              collapsible: true
-              // RAM only where the CPU reports it (RAPL dram); elsewhere it is part of "Other".
-              // Without an iGPU domain the package total cannot be split.
-              rows: {
-                var list = [
-                  {
-                    label: root.powerChain && root.powerChain.igpuW !== null ? "CPU" : "CPU package",
-                    value: root.powerChain && root.powerChain.cpuW !== null
-                      ? root.plainWatt(root.powerChain.cpuW - (root.powerChain.igpuW === null ? 0 : root.powerChain.igpuW))
-                      : "—"
-                  },
-                  { label: "iGPU", value: root.powerChain ? root.plainWatt(root.powerChain.igpuW) : "—" }
-                ]
-                if (root.powerChain && root.powerChain.ramW !== null)
-                  list.push({ label: "RAM", value: root.plainWatt(root.powerChain.ramW) })
-                list.push({ label: "Other", value: root.powerChain ? root.plainWatt(root.powerChain.screenW) : "—" })
-                return list
-              }
-            }
-
-            FlowArrow {
-              dir: root.batteryFlowDir()
-              implicitHeight: Math.max(sourceNode.implicitHeight, batteryNode.implicitHeight)
-            }
-
-            // Battery: always on the right. + in, − out.
-            FlowNode {
-              id: batteryNode
-              width: flowRow.nodeWidth
-              iconText: ""
-              title: "Battery"
-              value: root.powerChain ? root.signedWatt(root.powerChain.batteryW) : "—"
-              sub: root.batterySubText()
-            }
-          }
-        }
-
-        // ---------- Dell charge mode ----------
-        PanelSeparator {
-          foreground: root.bar.foreground
-          visible: root.dellWmiReady
-        }
-
-        Column {
-          width: parent.width
-          spacing: Style.space(10)
-          visible: root.dellWmiReady
-
-          SectionHeader {
-            text: "CHARGE MODE"
-            hint: root.sectionHint("charging", root.pendingCharge, ["charging", "thresholds"])
-          }
-
-          Row {
-            id: modeRow
-            width: parent.width
-            spacing: Style.space(6)
-
-            readonly property real cellWidth: root.chargeModes.length > 0
-              ? (width - spacing * (root.chargeModes.length - 1)) / root.chargeModes.length
-              : 0
-
-            Repeater {
-              model: root.chargeModes.length
-              Button {
-                required property int index
-                readonly property string modelData: root.chargeModes[index] || ""
-                objectName: "charge-" + modelData
-                width: modeRow.cellWidth
-                text: modelData === "PrimAcUse" ? "AC" : modelData
-                fontSize: Style.font.bodySmall
-                foreground: root.bar.foreground
-                fontFamily: root.bar.fontFamily
-                horizontalPadding: Style.spacing.controlPaddingX
-                verticalPadding: Style.spacing.controlPaddingY + Style.space(2)
-                bordered: true
-                enabled: root.featureEnabled("charging")
-                opacity: enabled ? 1 : 0.5
-                active: root.chargeMode === modelData
-                tooltipText: Model.DELL_MODE_INFO[modelData] || ""
-                onClicked: root.chooseChargeMode(modelData)
-              }
-            }
-          }
-
-          // Primarily AC keeps what it replaced, so it can be undone here.
-          Button {
-            objectName: "restoreProtection"
-            width: parent.width
-            visible: !!(root.powerController && root.powerController.protectionSnapshot)
-            iconText: ""
-            text: Presentation.restoreText(root.powerController && root.powerController.protectionSnapshot
-              ? root.powerController.protectionSnapshot.before : null)
-            fontSize: Style.font.bodySmall
-            enabled: !root.dellBusy && root.powerController && root.powerController.helperCompatible
-            foreground: root.bar.foreground
-            fontFamily: root.bar.fontFamily
-            bordered: true
-            onClicked: root.powerController.restoreProtection()
-          }
-        }
-
-        // ---------- Dell USB options ----------
-        PanelSeparator {
-          foreground: root.bar.foreground
-          visible: root.usbPowerShareReady || root.typeCPowerReady
-        }
-
-        Column {
-          objectName: "usbSection"
-          width: parent.width
-          spacing: Style.space(10)
-          visible: root.usbPowerShareReady || root.typeCPowerReady
-
-          PanelSectionHeader {
-            text: "USB PORTS"
-            foreground: root.bar.foreground
-            fontFamily: root.bar.fontFamily
-          }
-
-          Row {
-            width: parent.width
-            spacing: Style.space(6)
-            visible: root.usbPowerShareReady
-
-            DellToggle {
-              label: "USB PowerShare"
-              width: parent.width
-              isOn: root.dellStatus !== null && root.dellStatus.usbPowerShare === "Enabled"
-              busy: root.dellBusy || !root.featureEnabled("usb")
-              tooltipText: "Keeps the USB-A port powered while the laptop is off or asleep (to charge a phone)"
-              onTriggered: root.setUsbPowerShare()
-            }
-          }
-
-          Row {
-            width: parent.width
-            spacing: Style.space(6)
-            visible: root.typeCPowerReady
-
-            Button {
-              width: (parent.width - parent.spacing) / 2
-              text: "Type-C 7.5 W"
-              fontSize: Style.font.bodySmall
-              foreground: root.bar.foreground
-              fontFamily: root.bar.fontFamily
-              bordered: true
-              enabled: !root.dellBusy && root.featureEnabled("usb")
-              active: root.dellStatus !== null && root.dellStatus.typeCPower === "7.5W"
-              tooltipText: "Max power delivered by the USB-C port to connected devices"
-              onClicked: root.setDellTypeCPower("7.5W")
-            }
-
-            Button {
-              width: (parent.width - parent.spacing) / 2
-              text: "Type-C 15 W"
-              fontSize: Style.font.bodySmall
-              foreground: root.bar.foreground
-              fontFamily: root.bar.fontFamily
-              bordered: true
-              enabled: !root.dellBusy && root.featureEnabled("usb")
-              active: root.dellStatus !== null && root.dellStatus.typeCPower === "15W"
-              tooltipText: "Max power delivered by the USB-C port to connected devices"
-              onClicked: root.setDellTypeCPower("15W")
-            }
-          }
-        }
-
-        // ---------- Extensions: one line each until opened ----------
-        PanelSeparator { foreground: root.bar.foreground }
-
-        Column {
-          width: parent.width
-          spacing: Style.space(2)
-
-        // Thermal mode (firmware modes power-profiles-daemon cannot reach)
-        Section {
-          objectName: "thermalSection"
-          width: parent.width
-          bar: root.bar
-          title: root.brand + " Thermal Mode"
-          summary: root.featureEnabled("thermal")
-            ? Model.thermalLabel(root.thermalMode) + (root.profilesLinked && root.profilesReady ? " · Linked" : "")
-            : "Off in settings"
-          visible: root.thermalReady
-
-          ChoiceFlow {
-            id: thermalGrid
-            columns: 2
-            count: root.thermalModes.length
-
-            Repeater {
-              model: root.thermalModes.length
-              Button {
-                required property int index
-                readonly property string modelData: root.thermalModes[index] || ""
-                width: thermalGrid.cellWidth(index)
-                iconText: Model.thermalIcon(String(modelData))
-                iconSize: Style.font.title
-                text: Model.thermalLabel(String(modelData))
-                fontSize: Style.font.bodySmall
-                foreground: root.bar.foreground
-                fontFamily: root.bar.fontFamily
-                horizontalPadding: Style.spacing.controlPaddingX
-                verticalPadding: Style.spacing.controlPaddingY + Style.space(2)
-                bordered: true
-                enabled: root.featureEnabled("thermal")
-                opacity: enabled ? 1 : 0.5
-                active: root.thermalMode === modelData
-                tooltipText: Model.thermalTip(String(modelData))
-                onClicked: root.setThermalProfile(String(modelData))
-              }
-            }
-          }
-          Caption {
-            visible: root.profilesLinked && root.profilesReady
-            text: "Linked: also sets the matching power profile."
-          }
         }
 
         // ---------- Fans and temperatures ----------
-        // Opt-in from Settings, so it opens showing its readings.
-        Section {
-          width: parent.width
+        // Opt-in from Settings; the closed row still shows the hottest reading.
+        MoreRow {
           objectName: "sensorSection"
-          bar: root.bar
           title: "Fans & Temperatures"
           summary: root.sensorSummary()
-          expanded: true
           visible: root.sensorsReady
 
           // Counted rather than listed: the status poll hands a new array every
@@ -1484,10 +1505,8 @@ Panel {
           }
         }
 
-        Section {
-          width: parent.width
+        MoreRow {
           objectName: "boostSection"
-          bar: root.bar
           title: "Fan Boost"
           summary: root.boostSummary()
           visible: root.fanBoostAvailable
@@ -1507,14 +1526,87 @@ Panel {
           }
         }
 
-        // Opt-in from Settings, so it opens showing its readings.
-        Section {
+        // ---------- USB ports: rarely changed, so summarised ----------
+        MoreRow {
+          objectName: "usbSection"
+          title: "USB Ports"
+          summary: root.usbSummary()
+          visible: root.usbPowerShareReady || root.typeCPowerReady
+
+          // An on/off setting reads best as a switch, as in the stock panel.
+          Item {
+            objectName: "usbPowerShareRow"
+            width: parent.width
+            visible: root.usbPowerShareReady
+            implicitHeight: Math.max(powerShareLabel.implicitHeight, powerShareSwitch.implicitHeight)
+
+            InfoLabel {
+              id: powerShareLabel
+              anchors.left: parent.left
+              anchors.right: powerShareSwitch.left
+              anchors.rightMargin: Style.space(8)
+              anchors.verticalCenter: parent.verticalCenter
+              elide: Text.ElideRight
+              text: "PowerShare: charge devices while off"
+            }
+
+            ToggleSwitch {
+              id: powerShareSwitch
+              anchors.right: parent.right
+              anchors.verticalCenter: parent.verticalCenter
+              checked: root.dellStatus !== null && root.dellStatus.usbPowerShare === "Enabled"
+              busy: root.dellBusy
+              enabled: root.featureEnabled("usb")
+              trackHeight: Math.round(powerShareLabel.font.pixelSize * 1.2)
+              cursorPad: Style.space(3)
+              foreground: root.bar.foreground
+              onToggled: if (!root.dellBusy) root.setUsbPowerShare()
+            }
+          }
+
+          Item {
+            width: parent.width
+            visible: root.typeCPowerReady
+            implicitHeight: typeCChoices.implicitHeight
+
+            InfoLabel {
+              anchors.left: parent.left
+              anchors.right: typeCChoices.left
+              anchors.rightMargin: Style.space(8)
+              anchors.verticalCenter: parent.verticalCenter
+              elide: Text.ElideRight
+              text: "Type-C output"
+            }
+
+            Row {
+              id: typeCChoices
+              anchors.right: parent.right
+              spacing: Style.space(6)
+
+              Repeater {
+                model: ["7.5W", "15W"]
+                Button {
+                  required property string modelData
+                  width: Style.space(64)
+                  text: modelData.replace("W", " W")
+                  fontSize: Style.font.bodySmall
+                  foreground: root.bar.foreground
+                  fontFamily: root.bar.fontFamily
+                  bordered: true
+                  enabled: !root.dellBusy && root.featureEnabled("usb")
+                  active: root.dellStatus !== null && root.dellStatus.typeCPower === modelData
+                  tooltipText: "Most power the USB-C port gives connected devices"
+                  onClicked: root.setDellTypeCPower(modelData)
+                }
+              }
+            }
+          }
+        }
+
+        MoreRow {
           objectName: "detailsSection"
-          width: parent.width
-          bar: root.bar
           title: "Battery Details"
           summary: Presentation.detailsSummary(root.basicBattery)
-          expanded: true
           visible: root.featureShown("batteryDetails")
           InfoPair { label: "Firmware health"; value: Presentation.healthText(root.basicBattery) }
           InfoPair { label: "Capacity health"; value: Presentation.capacityHealthText(root.basicBattery) }
@@ -1528,33 +1620,30 @@ Panel {
         }
 
         // Policy status stays visible here; configuring it happens in Settings.
-        Section {
+        MoreRow {
           objectName: "policyRow"
-          width: parent.width
-          bar: root.bar
           title: "Power Saving"
           summary: root.policySummary()
           navigates: true
           visible: root.policiesShown
           onActivated: root.featuresOpen = true
         }
+        // Only a pause needs words: why the automatic changes are held back.
         Caption {
-          visible: root.policiesShown && root.policiesOn
-          leftPadding: Style.spacing.controlPaddingX
-          width: parent.width
-          text: root.powerController
-            ? (root.powerController.ownership.conflict ? root.powerController.ownership.reason : root.powerController.policyReason)
-            : "Controller loading"
+          objectName: "policyReason"
+          visible: root.policiesShown && root.policiesPaused
+          bottomPadding: Style.space(6)
+          text: !root.powerController ? ""
+            : (root.powerController.ownership.conflict || !root.powerController.ownership.known
+              ? root.powerController.ownership.reason : root.powerController.policyReason)
           wrapMode: Text.WordWrap
           elide: Text.ElideNone
         }
 
-        Section {
+        MoreRow {
           objectName: "openSettings"
-          width: parent.width
-          bar: root.bar
           title: "Settings"
-          summary: "F"
+          shortcut: "F"
           navigates: true
           onActivated: root.featuresOpen = true
         }
@@ -1573,9 +1662,19 @@ Panel {
         height: Math.max(Style.space(24), panelScroll.height * panelScroll.visibleArea.heightRatio)
         color: root.bar.foreground
         opacity: panelScroll.moving ? 0.5 : 0.25
-        Behavior on opacity { NumberAnimation { duration: 150 } }
+        Behavior on opacity { NumberAnimation { duration: Style.duration(150) } }
       }
     }
+  }
+
+  // A summary row in the panel's list, one open at a time.
+  component MoreRow: Section {
+    width: parent.width
+    bar: root.bar
+    bleed: root.rowBleed
+    selfToggle: false
+    expanded: !navigates && root.openSection !== "" && root.openSection === objectName
+    onToggleRequested: root.openSection = root.openSection === objectName ? "" : objectName
   }
 
   // Section label with an optional muted status on the right ("Applying…",
@@ -1588,17 +1687,17 @@ Panel {
     PanelSectionHeader {
       id: headerLabel
       text: parent.text
-      foreground: root.bar.foreground
-      fontFamily: root.bar.fontFamily
+      foreground: root.ink
+      fontFamily: root.inkFont
     }
     Text {
       anchors.right: parent.right
       anchors.baseline: headerLabel.baseline
       textFormat: Text.PlainText
       text: parent.hint
-      color: root.bar.foreground
+      color: root.ink
       opacity: 0.55
-      font.family: root.bar.fontFamily
+      font.family: root.inkFont
       font.pixelSize: Style.font.caption
     }
   }
@@ -1701,7 +1800,7 @@ Panel {
         width: parent.width * Model.fanFraction(fanRow.fan)
         color: root.bar.foreground
 
-        Behavior on width { NumberAnimation { duration: 400; easing.type: Easing.OutCubic } }
+        Behavior on width { NumberAnimation { duration: Style.duration(400); easing.type: Easing.OutCubic } }
       }
     }
 
@@ -1787,24 +1886,14 @@ Panel {
     }
   }
 
-  component DellToggle: Button {
-    property string label: ""
-    property bool isOn: false
-    property bool busy: false
-    signal triggered()
-
-    width: (parent.width - parent.spacing) / 2
-    text: label
-    fontSize: Style.font.bodySmall
-    foreground: root.bar.foreground
-    fontFamily: root.bar.fontFamily
-    bordered: true
-    enabled: !busy
-    active: isOn
-    onClicked: triggered()
-  }
-
+  // A dotted run between two flow nodes. The lit dots march the way the
+  // power goes, quicker the more watts flow; a chevron at the far end keeps
+  // the direction readable with motion off. Idle, the run stays dim.
+  // Three square pixels marching the way the power flows (pixel-art feel),
+  // dim and still when nothing flows. With motion off they hold a ramp
+  // that brightens toward the head, so the direction still reads.
   component FlowArrow: Item {
+    id: flowArrow
     property string dir: "none"
     property int phase: 0
 
@@ -1813,61 +1902,86 @@ Panel {
     function dotOpacity(index) {
       if (dir === "none") return 0.22
       var idx = dir === "left" ? (2 - index) : index
+      if (Style.reduceMotion) return [0.3, 0.6, 1.0][idx]
       return phase === idx ? 1.0 : 0.22
     }
 
     Timer {
       interval: 240
-      running: root.opened && dir !== "none"
+      running: root.opened && flowArrow.visible && flowArrow.dir !== "none" && !Style.reduceMotion
       repeat: true
-      onTriggered: parent.phase = (parent.phase + 1) % 3
+      onTriggered: flowArrow.phase = (flowArrow.phase + 1) % 3
     }
 
-    // Three square pixels marching in the flow direction (pixel-art feel).
     Row {
       anchors.centerIn: parent
       spacing: 2
 
-      Rectangle { width: 3; height: 3; color: root.bar.foreground; opacity: parent.parent.dotOpacity(0) }
-      Rectangle { width: 3; height: 3; color: root.bar.foreground; opacity: parent.parent.dotOpacity(1) }
-      Rectangle { width: 3; height: 3; color: root.bar.foreground; opacity: parent.parent.dotOpacity(2) }
+      Repeater {
+        model: 3
+        Rectangle {
+          required property int index
+          width: 3
+          height: 3
+          color: root.ink
+          opacity: flowArrow.dotOpacity(index)
+        }
+      }
     }
   }
 
-  component FlowNode: Column {
+  // One tile of the flow: icon, name, watts and, on the battery, a
+  // sub-line with the pack voltage and current. While the panel waits for
+  // the helper (held) the figures show the last reading, dimmed.
+  component FlowNode: Item {
     id: node
     property string iconText: ""
     property string title: ""
     property string value: ""
     property string sub: ""
+    // Keeps the sub-line's room while it is still empty.
+    property bool hasSub: false
     property var rows: []
     property bool dimmed: false
+    property bool held: false
     property bool collapsible: false
     property bool expanded: false
+    property real minHeight: 0
+    // Its height with the breakdown shut, which the row matches.
+    readonly property real baseHeight: nodeHead.implicitHeight + Style.space(12)
+    readonly property real figureOpacity: held ? 0.45 : 1
 
-    spacing: Style.space(2)
+    implicitHeight: Math.max(minHeight, nodeBox.implicitHeight + Style.space(12))
 
     Rectangle {
-      width: parent.width
-      implicitHeight: nodeBox.implicitHeight + Style.space(12)
+      anchors.fill: parent
       radius: Math.max(2, Style.cornerRadius)
       color: "transparent"
       border.width: 1
-      border.color: Qt.rgba(root.bar.foreground.r, root.bar.foreground.g, root.bar.foreground.b, node.dimmed ? 0.12 : 0.3)
+      border.color: Qt.rgba(root.ink.r, root.ink.g, root.ink.b, node.dimmed ? 0.12 : 0.3)
+    }
+
+    // From the top, so the three tiles' lines sit level.
+    Column {
+      id: nodeBox
+      anchors.top: parent.top
+      anchors.topMargin: Style.space(6)
+      anchors.horizontalCenter: parent.horizontalCenter
+      width: parent.width - Style.space(10)
+      spacing: Style.space(2)
 
       Column {
-        id: nodeBox
-        anchors.centerIn: parent
-        width: parent.width - Style.space(10)
+        id: nodeHead
+        width: parent.width
         spacing: Style.space(2)
 
         Text {
           textFormat: Text.PlainText
           visible: node.iconText !== ""
           text: node.iconText
-          color: root.bar.foreground
+          color: root.ink
           opacity: node.dimmed ? 0.4 : 1
-          font.family: root.bar.fontFamily
+          font.family: root.inkFont
           font.pixelSize: Style.font.title
           anchors.horizontalCenter: parent.horizontalCenter
         }
@@ -1875,9 +1989,9 @@ Panel {
         Text {
           textFormat: Text.PlainText
           text: node.title
-          color: root.bar.foreground
+          color: root.ink
           opacity: node.dimmed ? 0.4 : 0.6
-          font.family: root.bar.fontFamily
+          font.family: root.inkFont
           font.pixelSize: Style.font.caption
           anchors.horizontalCenter: parent.horizontalCenter
           elide: Text.ElideRight
@@ -1885,56 +1999,64 @@ Panel {
           horizontalAlignment: Text.AlignHCenter
         }
 
-        // Power line + small "+"/"−" square to expand the breakdown.
+        // Power line + small "+"/"−" square to open the breakdown.
         Row {
           anchors.horizontalCenter: parent.horizontalCenter
           spacing: Style.space(6)
 
           Text {
+            anchors.verticalCenter: parent.verticalCenter
             textFormat: Text.PlainText
-            visible: node.value !== ""
             text: node.value
-            color: root.bar.foreground
-            opacity: node.dimmed ? 0.5 : 1
-            font.family: root.bar.fontFamily
+            color: root.ink
+            opacity: (node.dimmed ? 0.5 : 1) * node.figureOpacity
+            font.family: root.inkFont
             font.pixelSize: Style.font.bodySmall
             font.bold: true
+            Behavior on opacity { NumberAnimation { duration: Style.duration(180); easing.type: Easing.OutCubic } }
           }
 
           Rectangle {
+            objectName: node.collapsible ? "flowBreakdownToggle" : ""
             visible: node.collapsible
+            anchors.verticalCenter: parent.verticalCenter
             width: Style.space(16)
             height: Style.space(16)
             radius: 2
             color: "transparent"
             border.width: 1
-            border.color: Qt.rgba(root.bar.foreground.r, root.bar.foreground.g, root.bar.foreground.b, 0.4)
+            border.color: Qt.rgba(root.ink.r, root.ink.g, root.ink.b, toggleMouse.containsMouse ? 0.7 : 0.4)
+            signal clicked()
+            onClicked: node.expanded = !node.expanded
 
             Text {
               textFormat: Text.PlainText
               text: node.expanded ? "\u2212" : "+"
               anchors.centerIn: parent
-              color: root.bar.foreground
-              font.family: root.bar.fontFamily
+              color: root.ink
+              font.family: root.inkFont
               font.pixelSize: Style.font.caption
               font.bold: true
             }
 
             MouseArea {
+              id: toggleMouse
               anchors.fill: parent
+              anchors.margins: -Style.space(4)
+              hoverEnabled: true
               cursorShape: Qt.PointingHandCursor
-              onClicked: node.expanded = !node.expanded
+              onClicked: parent.clicked()
             }
           }
         }
 
         Text {
           textFormat: Text.PlainText
-          visible: node.sub !== ""
+          visible: node.hasSub || node.sub !== ""
           text: node.sub
-          color: root.bar.foreground
-          opacity: 0.5
-          font.family: root.bar.fontFamily
+          color: root.ink
+          opacity: 0.5 * node.figureOpacity
+          font.family: root.inkFont
           // Slightly smaller than caption: the battery sub packs
           // "8.68 V · 1.84 A" into a third-width tile.
           font.pixelSize: Math.max(8, Style.font.caption - 1)
@@ -1942,35 +2064,44 @@ Panel {
           elide: Text.ElideRight
           width: parent.width
           horizontalAlignment: Text.AlignHCenter
+          Behavior on opacity { NumberAnimation { duration: Style.duration(180); easing.type: Easing.OutCubic } }
         }
+      }
 
-        Repeater {
-          model: node.rows
+      // The breakdown: name on the left, watts on the right.
+      Repeater {
+        model: node.collapsible && !node.expanded ? [] : node.rows
 
-          Row {
-            required property var modelData
-            width: parent.width
-            visible: !node.collapsible || node.expanded
+        Item {
+          required property var modelData
+          width: parent.width
+          implicitHeight: Math.max(rowLabel.implicitHeight, rowValue.implicitHeight)
 
-            Text {
-              textFormat: Text.PlainText
-              text: modelData.label
-              color: root.bar.foreground
-              opacity: 0.5
-              font.family: root.bar.fontFamily
-              font.pixelSize: Style.font.caption
-            }
+          Text {
+            id: rowLabel
+            anchors.left: parent.left
+            anchors.right: rowValue.left
+            anchors.rightMargin: Style.space(4)
+            elide: Text.ElideRight
+            textFormat: Text.PlainText
+            text: modelData.label
+            color: root.ink
+            opacity: 0.5
+            font.family: root.inkFont
+            // The sub-line's size: "CPU package 12.0 W" fits a third-width tile.
+            font.pixelSize: Math.max(8, Style.font.caption - 1)
+          }
 
-            Item { width: Style.space(4); height: 1 }
-
-            Text {
-              textFormat: Text.PlainText
-              text: modelData.value
-              color: root.bar.foreground
-              font.family: root.bar.fontFamily
-              font.pixelSize: Style.font.caption
-              font.bold: true
-            }
+          Text {
+            id: rowValue
+            anchors.right: parent.right
+            textFormat: Text.PlainText
+            text: modelData.value
+            color: root.ink
+            opacity: node.figureOpacity
+            font.family: root.inkFont
+            font.pixelSize: Math.max(8, Style.font.caption - 1)
+            font.bold: true
           }
         }
       }

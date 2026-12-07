@@ -25,6 +25,11 @@ Item {
   property var profiles: []
   property string activeProfile: ""
   property var powerChain: null
+  // The last reading, kept when the panels close: the helper measures for
+  // about a second, so a panel that opens again shows this one meanwhile.
+  // It goes with the feature, and powerChain itself still clears on close.
+  property var lastPowerChain: null
+  property real lastPowerChainAt: 0
   property var fans: []
   property var temps: []
   property bool busy: false
@@ -34,6 +39,8 @@ Item {
   property bool helperOutdated: false
   property string error: ""
   property string policyReason: "Policies are disabled."
+  // The policy is on but held back by something the user can see to.
+  property bool policyAttention: false
   property var protectionSnapshot: null
   property var policySnapshots: ({})
   property var policyState: ({episode: false, suspended: {profile: false, brightness: false}, lastSource: ""})
@@ -70,7 +77,8 @@ Item {
   property int flowSamples: 0
   readonly property bool anyOpen: Object.keys(panels).some(function(k) {return panels[k] === true})
   readonly property bool samplingSensors: anyOpen && featureVisible("telemetry") && can("telemetry")
-  readonly property bool samplingFlow: anyOpen && featureVisible("powerFlow") && can("powerFlow")
+  readonly property bool flowAvailable: featureVisible("powerFlow") && can("powerFlow")
+  readonly property bool samplingFlow: anyOpen && flowAvailable
   // Omarchy's battery service records the last 24 hours (Model.parseUsage);
   // the file it saves is read only while a panel shows the history.
   readonly property bool samplingHistory: anyOpen && featureVisible("batteryHistory")
@@ -396,6 +404,7 @@ Item {
   function evaluatePolicies() {
     if (!loaded || !status || !helperCompatible || !policiesArmed) {
       policyReason = !policiesArmed ? "Policies wait for an explicit enable or a battery event after loading." : "Waiting for verified status and snapshots."
+      policyAttention = false
       return
     }
     var d = UPower.displayDevice
@@ -415,7 +424,7 @@ Item {
       pending: busy || queue.length > 0, resume: resumePending}, policyState)
     var previousState = JSON.stringify(policyState)
     var wasEpisode = policyState.episode
-    policyState = result.state; policyReason = result.reason
+    policyState = result.state; policyReason = result.reason; policyAttention = result.attention === true
     if (!busy && !queue.length && ownership.known && !ownership.conflict && actual.ppd && actual.dell
         && d && d.isPresent && d.state !== UPowerDeviceState.Unknown) resumePending = false
     if (wasEpisode && !policyState.episode) {
@@ -515,6 +524,7 @@ Item {
     if (!samplingFlow) { flowProc.running = false; powerChain = null }
     else if (!flowProc.running) flowProc.running = true
   }
+  onFlowAvailableChanged: if (!flowAvailable) { lastPowerChain = null; lastPowerChainAt = 0 }
   Component.onCompleted: { bridgeInFlight = true; bridgeProc.running = true }
   IpcHandler {
     target: root.pluginId
@@ -644,7 +654,11 @@ Item {
   Process {
     id: flowProc; clearEnvironment: true; environment: root.procEnv
     command: ["/usr/bin/timeout", "-k", "2", "15", "/usr/bin/sudo", "-n", root.helperPath, "power-chain"]
-    stdout: CappedCollector { proc: flowProc; onFinished: function(t) { if (root.samplingFlow) { root.powerChain = Model.parsePowerChain(t); if (root.powerChain) root.flowSamples += 1 } } }
+    stdout: CappedCollector { proc: flowProc; onFinished: function(t) {
+      if (!root.samplingFlow) return
+      root.powerChain = Model.parsePowerChain(t)
+      if (root.powerChain) { root.flowSamples += 1; root.lastPowerChain = root.powerChain; root.lastPowerChainAt = Date.now() }
+    } }
   }
   Process {
     id: bridgeProc; clearEnvironment: true; environment: root.procEnv

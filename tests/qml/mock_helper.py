@@ -5,6 +5,7 @@ import copy
 import json
 import os
 import sys
+import time
 from pathlib import Path
 
 root = Path(__file__).parent
@@ -96,6 +97,9 @@ elif operation == "sensors":
         }
     )
 elif operation == "power-chain":
+    # The real helper measures for a second before it answers.
+    if flags.get("measure-delay"):
+        time.sleep(1)
     output(
         {
             "source": "mains",

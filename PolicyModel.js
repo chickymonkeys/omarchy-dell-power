@@ -89,8 +89,11 @@ function evaluate(input, previous) {
   var actual = input.actual || {};
   var snapshots = input.snapshots || {};
   var actions = [];
-  function result(reason) {
-    return { state: state, actions: actions, reason: reason };
+  // attention marks a policy that is on but held back by something the user
+  // can see to (a requirement, a setting, another service), as opposed to
+  // one that is working or simply waiting for its moment.
+  function result(reason, attention) {
+    return { state: state, actions: actions, reason: reason, attention: attention === true };
   }
   var saver = setting(settings, "saverEnabled") === true;
   var automation = setting(settings, "automationEnabled") === true;
@@ -99,8 +102,8 @@ function evaluate(input, previous) {
   // Preserve transitions until the in-flight action's fresh result is known.
   if (input.pending === true) return result("A hardware transaction is pending.");
   if (ownership.conflict === true)
-    return result(ownership.reason || "A competing profile restorer is active.");
-  if (ownership.known !== true) return result(ownership.reason || "Profile ownership is unknown.");
+    return result(ownership.reason || "A competing profile restorer is active.", true);
+  if (ownership.known !== true) return result(ownership.reason || "Profile ownership is unknown.", true);
   if (
     battery.known !== true ||
     typeof battery.onBattery !== "boolean" ||
@@ -112,9 +115,9 @@ function evaluate(input, previous) {
     setting(settings, "systemProfilesEnabled") !== true ||
     setting(settings, "thermalEnabled") !== true
   )
-    return result("Policies require enabled system profiles and Dell thermal controls.");
+    return result("Policies require enabled system profiles and Dell thermal controls.", true);
   if (capabilities.systemProfiles !== true || capabilities.thermal !== true)
-    return result("Policies require system profile and Dell thermal capabilities.");
+    return result("Policies require system profile and Dell thermal capabilities.", true);
   if (!validPair(actual)) return result("Actual profile state is unknown.");
 
   var source = battery.onBattery ? "battery" : "ac";
@@ -124,14 +127,14 @@ function evaluate(input, previous) {
   var saverPair = { ppd: "power-saver", dell: "quiet" };
   if (saver) {
     if (!validPercent(enter) || !validPercent(exit) || enter >= exit)
-      return result("Saver thresholds must be between 0 and 100 with exit above enter.");
+      return result("Saver thresholds must be between 0 and 100 with exit above enter.", true);
     state.episode =
       battery.onBattery &&
       battery.percent < exit &&
       (wasEpisode || (battery.discharging && battery.percent <= enter));
     if (!wasEpisode && state.episode) state.suspended = { profile: false, brightness: false };
     if (state.episode && !supportedPair(saverPair, capabilities))
-      return result("Power Saver and Dell Quiet are not both supported.");
+      return result("Power Saver and Dell Quiet are not both supported.", true);
   }
 
   // A snapshot proves ownership only while fresh actual still equals applied.
@@ -172,8 +175,9 @@ function evaluate(input, previous) {
       return result(
         "Saver override suspended after a manual or external change." +
           (brightnessReason ? " " + brightnessReason : ""),
+        true,
       );
-    return result(brightnessReason || "Battery saver is active.");
+    return result(brightnessReason || "Battery saver is active.", brightnessReason !== "");
   }
 
   if (saver && wasEpisode && !state.episode) {
@@ -216,7 +220,7 @@ function evaluate(input, previous) {
     var profiles = input.sourceProfiles || {};
     var pair = profiles[source];
     if (!supportedPair(pair, capabilities))
-      return result("The " + source + " profile pair is missing or unsupported.");
+      return result("The " + source + " profile pair is missing or unsupported.", true);
     state.lastSource = source;
     if (!samePair(actual, pair) || !cpuMatches(actual, pair.ppd))
       actions.push({

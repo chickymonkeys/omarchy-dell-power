@@ -96,15 +96,6 @@ Column {
       checked: page.setting("syncPpd", true)
       onClicked: page.controller.setSetting("syncPpd", !checked)
     }
-    SliderSetting {
-      objectName: "markerStepSetting"
-      visible: page.available("thresholds")
-      label: "Charge Marker Step"
-      value: Number(page.setting("chargeLimitStep", 5))
-      minimum: 1; maximum: 20
-      suffix: "%"
-      onChosen: function(v) { page.controller.setSetting("chargeLimitStep", v) }
-    }
   }
 
   // ---------- What the battery panel shows ----------
@@ -212,7 +203,7 @@ Column {
     }
     BodyText {
       visible: page.policiesOn && !(page.controller && page.controller.ownership.conflict)
-      text: page.controller ? page.controller.policyReason : ""
+      text: page.controller ? "Status: " + page.controller.policyReason : ""
       opacity: 0.6
     }
   }
@@ -250,7 +241,18 @@ Column {
     width: parent.width
     bar: page.bar
     title: "Advanced"
-    summary: "Allow and show each feature"
+    summary: "Marker step, per-feature switches"
+    inset: Style.spacing.controlPaddingX
+    // A tuning knob, not an everyday setting.
+    SliderSetting {
+      objectName: "markerStepSetting"
+      visible: page.available("thresholds")
+      label: "Charge Marker Step"
+      value: Number(page.setting("chargeLimitStep", 5))
+      minimum: 1; maximum: 20
+      suffix: "%"
+      onChosen: function(v) { page.controller.setSetting("chargeLimitStep", v) }
+    }
     BodyText {
       text: "Allow permits actions, including automatic ones. Show only changes what the panel displays. Neither undoes applied settings."
       opacity: 0.6

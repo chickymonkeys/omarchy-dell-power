@@ -52,3 +52,8 @@ assert.equal(P.restoreText({ mode: "Custom", start: 50, end: 80 }), "Restore Cus
 assert.equal(P.restoreText({ mode: "Adaptive", start: 50, end: 80 }), "Restore Adaptive");
 assert.equal(P.restoreText(null), "Restore previous charging");
 console.log("Presentation formatting checks passed.");
+assert.equal(P.chargeModeText("Custom", 50, 80), "Charges from 50% to 80%. Drag the markers to adjust.");
+assert.equal(P.chargeModeText("Custom", null, 80), "Charges between your own start and stop levels.");
+assert.equal(P.chargeModeText("Adaptive"), "Learns your routine and charges to suit it.");
+assert.equal(P.chargeModeText(""), "");
+for (const mode of P.CHARGE_ORDER) assert.ok(P.chargeModeText(mode, 50, 80).length <= 56, mode + " text fits one caption line");

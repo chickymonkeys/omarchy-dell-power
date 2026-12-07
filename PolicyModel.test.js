@@ -553,4 +553,14 @@ test("QML-style import works without Node module or Qt globals", () => {
   assert.equal(context.evaluate(input()).actions.length, 2);
 });
 
+test("attention marks a held-back policy, not a working or waiting one", () => {
+  assert.equal(Model.evaluate(input({ settings: { thermalEnabled: false } })).attention, true);
+  assert.equal(Model.evaluate(input({ ownership: { known: true, conflict: true, reason: "x" } })).attention, true);
+  assert.equal(Model.evaluate(input({ settings: { saverEnabled: false, automationEnabled: true },
+    sourceProfiles: { battery: { ppd: "nope", dell: "nope" } } })).attention, true);
+  const working = Model.evaluate(input({ settings: { saverEnabled: false, automationEnabled: true } }));
+  assert.equal(working.reason, "Using the configured battery profile pair.");
+  assert.equal(working.attention, false);
+  assert.equal(Model.evaluate(input({ settings: { saverEnabled: false } })).attention, false);
+});
 console.log("\n" + passed + " policy tests passed.");
