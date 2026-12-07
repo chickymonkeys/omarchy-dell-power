@@ -197,6 +197,9 @@ ShellRoot {
         var capacityStat = fixture.find(panel, "capacityStat")
         fixture.check(capacityStat.label === "Current capacity" && capacityStat.value === "34.3 Wh",
           "top stats show the energy stored now")
+        // The helper's status has the battery, so Omarchy's reading is not taken.
+        fixture.check(capacityStat.visible && Object.keys(c.batteryInfo).length === 0,
+          "the stats show on the helper's battery reading alone")
         var details = fixture.find(panel, "detailsSection")
         fixture.check(JSON.stringify([capacityStat.value, details.summary]).indexOf("\u2248") < 0,
           "readings carry no estimate mark")
@@ -226,6 +229,12 @@ ShellRoot {
         UPower.displayDevice.state = UPowerDeviceState.Discharging
         fixture.check(limitStat.label === "Time left" && limitStat.value === "2h 17m",
           "a battery draining on AC shows the time left")
+        // UPower's rate lags an unplug; the helper's reading of the battery (15 W) counts.
+        var upowerRate = UPower.displayDevice.changeRate
+        UPower.displayDevice.changeRate = 0
+        fixture.check(limitStat.label === "Time left" && limitStat.value === "2h 17m",
+          "with no UPower rate yet the helper's battery reading times what is left")
+        UPower.displayDevice.changeRate = upowerRate
         c.dellStatus = savedStatus
         UPower.displayDevice.state = previousState
         fixture.find(panel, "thermalSectionHeader").clicked()

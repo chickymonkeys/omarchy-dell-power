@@ -119,7 +119,7 @@ elif operation == "power-chain":
         }
     )
 elif operation == "battery-info":
-    print("percentage\t67%\nsize\t51 Wh\ncycles\t12\nrate\t15 W")
+    print("percentage\t67%\nsize\t51 Wh\ncycles\t12\nrate\t15 W\ntime\t1h 5m")
 elif operation == "profile-list":
     print(
         "\n".join(

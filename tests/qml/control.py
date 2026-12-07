@@ -20,6 +20,10 @@ if len(sys.argv) == 3 and sys.argv[1] in {
 }:
     flags[sys.argv[1]] = sys.argv[2] == "on"
     (root / "flags.json").write_text(json.dumps(flags))
+elif len(sys.argv) == 3 and sys.argv[1] == "charge-mode":
+    status = json.loads((root / "status.json").read_text())
+    status["wmi"]["mode"] = None if sys.argv[2] == "none" else sys.argv[2]
+    (root / "status.json").write_text(json.dumps(status))
 elif sys.argv[1:] == ["external-change"]:
     status = json.loads((root / "status.json").read_text())
     status["thermal"]["profile"] = "performance"

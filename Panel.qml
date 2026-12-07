@@ -311,9 +311,17 @@ Panel {
 
   // Omarchy's own estimate counts to the kernel's stop threshold whichever
   // mode is active, so it stands in only for the time left, or when the helper
-  // reports no charge mode at all.
+  // reports no charge mode at all; it is read only without the helper's
+  // battery and charge mode (Controller.helperBattery).
   function timeStatValue() {
-    var t = Model.batteryTimeText(UPower.displayDevice, upowerStates(), chargeTarget)
+    var d = UPower.displayDevice
+    var t = Model.batteryTimeText(d, upowerStates(), chargeTarget)
+    // UPower's rate can lag a change of power by tens of seconds; the helper
+    // reads the battery's own, as Omarchy's estimate does.
+    var rate = basicBattery.rateW
+    if (t === "" && d && typeof rate === "number")
+      t = Model.batteryTimeText({isPresent: d.isPresent, energy: d.energy, energyCapacity: d.energyCapacity,
+        changeRate: rate, state: d.state}, upowerStates(), chargeTarget)
     if (t !== "") return t
     if (batteryDraining || !dellStatus || dellStatus.mode === "") return batteryInfo.time || "—"
     return "—"
@@ -959,7 +967,7 @@ Panel {
         // the battery sits above the charge-control start threshold, and we
         // refuse to flicker the whole panel for that ~1s window.
         Row {
-          visible: root.batteryInfo.percentage !== undefined
+          visible: root.powerController ? root.powerController.batteryLoaded : root.batteryInfo.percentage !== undefined
           width: parent.width
           spacing: Style.space(20)
 

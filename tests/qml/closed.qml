@@ -6,7 +6,8 @@ import "plugin" as Plugin
 
 // What runs while every panel is closed, with source automation on (the poll
 // ticks every 500 ms here, check_qml.py): nothing at all until a decision,
-// which reads the status first, a failed read retried; an open panel polls.
+// which reads the status first, a failed read retried; an open panel polls
+// the status, and Omarchy's readings only for a round without it.
 ShellRoot {
   id: fixture
   property int stage: 0
@@ -72,7 +73,7 @@ ShellRoot {
     interval: 100; repeat: true; running: true
     onTriggered: {
       fixture.ticks++
-      if (fixture.ticks > 200) { fixture.check(false, "closed fixture stalled at stage " + fixture.stage + " error=" + c.error); fixture.finish(); return }
+      if (fixture.ticks > 300) { fixture.check(false, "closed fixture stalled at stage " + fixture.stage + " error=" + c.error); fixture.finish(); return }
       fixture.step()
     }
   }
@@ -129,8 +130,34 @@ ShellRoot {
     } else if (stage === 11) {
       if (++waited < 15) return
       var open = since(mark)
-      check(open.filter(function(x) { return x === "status" }).length >= 3 && open.indexOf("battery-info") >= 0
-        && open.indexOf("profile-list") >= 0, "an open panel reads everything on every tick")
+      check(open.filter(function(x) { return x === "status" }).length >= 3 && open.indexOf("battery-info") < 0
+        && open.indexOf("profile-list") < 0, "an open panel reads the status on every tick, which has the battery and profiles")
+      gate("fail-status", "on", 15)
+    } else if (stage === 15) {
+      mark = calls().length; waited = 0; stage = 16
+    } else if (stage === 16) {
+      // A round with no status reads Omarchy's battery and profiles instead.
+      var ops = since(mark)
+      if ((ops.indexOf("battery-info") < 0 || ops.indexOf("profile-list") < 0 || c.status === null) && ++waited < 30) return
+      check(ops.indexOf("battery-info") >= 0 && ops.indexOf("profile-list") >= 0, "without the status, Omarchy's readings stand in")
+      mark = calls().length; waited = 0; stage = 17
+    } else if (stage === 17) {
+      if (++waited < 10) return
+      var after = since(mark)
+      check(after.indexOf("status") >= 0 && after.indexOf("battery-info") < 0 && after.indexOf("profile-list") < 0
+        && c.batteryLoaded && Object.keys(c.batteryInfo).length === 0,
+        "with the status back they stop, and their stale battery reading is dropped")
+      gate("charge-mode", "none", 18)
+    } else if (stage === 18) {
+      mark = calls().length; waited = 0; stage = 19
+    } else if (stage === 19) {
+      // With no charge mode to count to, Omarchy's battery reading times the
+      // charge to the kernel's limit, so it is read on every tick.
+      if (++waited < 15) return
+      check(since(mark).filter(function(x) { return x === "battery-info" }).length >= 2 && c.batteryInfo.time === "1h 5m"
+        && since(mark).indexOf("profile-list") < 0, "without a charge mode Omarchy's battery reading is kept")
+      gate("charge-mode", "Custom", 20)
+    } else if (stage === 20) {
       c.setPanelOpen("fixture", false)
       waited = 0; stage = 12
     } else if (stage === 12) {

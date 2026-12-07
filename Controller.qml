@@ -22,7 +22,10 @@ Item {
   property int canonicalReadRetries: 0
   property var status: null
   property var dellStatus: null
+  // Omarchy's battery reading, taken only while the helper's status has no
+  // battery or charge mode (helperBattery); batteryLoaded once either landed.
   property var batteryInfo: ({})
+  property bool batteryLoaded: false
   property var profiles: []
   property string activeProfile: ""
   property var powerChain: null
@@ -215,10 +218,17 @@ Item {
   function policiesOn() { return featureEnabled("automation") || featureEnabled("saver") }
   function awaitStatus() { policyWaiting = true; refreshStatus() }
   function refreshStatus() { if (!statusProc.running && !busy) statusProc.running = true }
+  // The helper's status carries the battery and the system profiles too, so
+  // Omarchy's own readings are taken only without them. Its battery reading
+  // also times the charge to the kernel's limit, which the panel shows where
+  // the helper reports no charge mode to count to.
+  function helperBattery() {
+    return !!(status && status.battery && status.battery.state && status.wmi && typeof status.wmi.mode === "string")
+  }
   function refresh() {
     refreshStatus()
-    if (!batteryProc.running) batteryProc.running = true
-    if (!profilesProc.running) profilesProc.running = true
+    if (!helperBattery() && !batteryProc.running) batteryProc.running = true
+    if (!(status && status.ppd && status.ppd.available) && !profilesProc.running) profilesProc.running = true
     // Kept here, the file is saved a few times an hour: show the tally itself.
     if (samplingHistory) {
       if (recordingHistory && usageHeld) acceptUsage(JSON.stringify(usageTally))
@@ -250,6 +260,8 @@ Item {
     helperCompatible = true; helperOutdated = false; probed = true; status = obj; statusAt = Date.now(); statusRetry = false
     dellStatus = Model.parseDellStatus(JSON.stringify(obj))
     if (obj.ppd && obj.ppd.available) setProfiles(obj.ppd.choices, obj.ppd.profile)
+    // Omarchy's reading is no longer refreshed: drop it before it goes stale.
+    if (helperBattery()) { batteryLoaded = true; if (Object.keys(batteryInfo).length) batteryInfo = ({}) }
     if (protectionSnapshot && !(busy && currentAction && currentAction.meta.protection)
         && obj.wmi.mode !== null && obj.thresholds.start !== null && obj.thresholds.end !== null && !Logic.sameCharge(obj, protectionSnapshot.applied)) {
       protectionSnapshot = null
@@ -698,7 +710,7 @@ Item {
   Process {
     id: batteryProc; clearEnvironment: true; environment: root.procEnv
     command: ["/usr/bin/timeout", "-k", "2", "15", "/usr/share/omarchy/bin/omarchy-battery-status", "--shell"]
-    stdout: CappedCollector { proc: batteryProc; onFinished: function(t) { var v = Model.parseKeyValue(t); if (Object.keys(v).length) root.batteryInfo = v } }
+    stdout: CappedCollector { proc: batteryProc; onFinished: function(t) { var v = Model.parseKeyValue(t); if (Object.keys(v).length && !root.helperBattery()) { root.batteryInfo = v; root.batteryLoaded = true } } }
   }
   Process {
     id: profilesProc; clearEnvironment: true; environment: root.procEnv
