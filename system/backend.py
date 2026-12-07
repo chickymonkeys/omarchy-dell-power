@@ -42,6 +42,21 @@ class Refused(Exception):
     pass
 
 
+class CommandFailed(Refused):
+    """A fixed command exited non-zero; detail is the tail of its stderr."""
+
+    def __init__(self, message, detail=""):
+        super().__init__(message)
+        self.detail = detail
+
+
+def last_line(text, limit=200):
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    line = "".join(c if c.isprintable() else "?" for c in (lines[-1] if lines else ""))
+    # The specific cause ends the line (e.g. "...: Operation not supported").
+    return line if len(line) <= limit else "…" + line[-limit:]
+
+
 def integer(value, low, high):
     if not re.fullmatch(r"[0-9]{1,3}", str(value)):
         raise Refused("Expected a bounded integer")
@@ -86,6 +101,7 @@ class Hardware:
         self.root = Path(root)
         self.runner = runner
         self.sleep, self.monotonic = sleep, monotonic
+        self.ppd_restarted = False  # At most one daemon restart per transaction.
         self.battery = self.path("/sys/class/power_supply/BAT0")
         self.wmi = self.path(
             "/sys/class/firmware-attributes/dell-wmi-sysman/attributes"
@@ -149,8 +165,15 @@ class Hardware:
                 raise
             out.seek(0)
             result = out.read(16385)
-            if proc.returncode or len(result) > 16384:
-                raise Refused("Hardware command failed or exceeded output bound")
+            if len(result) > 16384:
+                raise Refused("Hardware command exceeded output bound")
+            if proc.returncode:
+                size = err.seek(0, os.SEEK_END)
+                err.seek(max(0, size - 4096))
+                detail = err.read(4096).decode("utf-8", errors="replace")
+                name = Path(args[0]).name
+                cause = last_line(detail) or f"exit status {proc.returncode}"
+                raise CommandFailed(f"{name} failed: {cause}", detail)
             return result.decode("utf-8", errors="replace").strip()
 
     def threshold_paths(self):
@@ -334,7 +357,7 @@ class Hardware:
         except (OSError, Refused):
             return {"available": False, "profile": None, "choices": []}
 
-    def set_ppd(self, profile):
+    def set_ppd(self, profile, heal=True):
         before = self.ppd()
         if profile not in PPD or profile not in before["choices"]:
             raise Refused("System profile unavailable")
@@ -347,8 +370,41 @@ class Hardware:
             # shared mode first, then select the requested daemon profile.
             self.run(["/usr/bin/powerprofilesctl", "set", "balanced"])
             self.verify(lambda: self.ppd()["profile"] == "balanced")
-        self.run(["/usr/bin/powerprofilesctl", "set", profile])
+        try:
+            self.run(["/usr/bin/powerprofilesctl", "set", profile])
+        except CommandFailed as error:
+            if not (heal and self.stale_ppd_probe(error)):
+                raise
+            self.restart_ppd()
+            self.run(["/usr/bin/powerprofilesctl", "set", profile])
         self.verify(lambda: self.ppd()["profile"] == profile)
+
+    def stale_ppd_probe(self, error):
+        # PPD 0.30 reads platform_profile_choices once, when it probes. The
+        # DA14260's two handlers (SoC Power Slider, dell-pc) load as separate
+        # modules at boot; if the daemon probes between them it caches a Low
+        # Power the combined interface no longer offers, and every Power Saver
+        # write fails with EOPNOTSUPP until the daemon probes again. The text
+        # is formatted in the daemon's locale, so also accept the D-Bus name of
+        # G_IO_ERROR_NOT_SUPPORTED (15), which does not depend on it.
+        return (
+            not self.ppd_restarted
+            and "platform_profile" in error.detail
+            and (
+                "_g_2dio_2derror_2dquark.Code15:" in error.detail
+                or "Operation not supported" in error.detail
+            )
+        )
+
+    def restart_ppd(self):
+        self.ppd_restarted = True
+        # Type=dbus: returns once the restarted daemon owns its bus name.
+        self.run(["/usr/bin/systemctl", "try-restart", "power-profiles-daemon.service"])
+        for _ in range(30):
+            if self.ppd()["available"]:
+                return
+            self.sleep(0.1)
+        raise Refused("power-profiles-daemon did not return after restart")
 
     def sync_cpu_profile(self, profile):
         expected = {
@@ -908,7 +964,8 @@ class Controller:
 
                 def restore_profiles():
                     if ppd != "none":
-                        hw.set_ppd(old_ppd)
+                        # Never restart the daemon inside the rollback deadline.
+                        hw.set_ppd(old_ppd, heal=False)
                     for c in controllers:
                         hw.write(hw.controller_path(c), c["profile"])
                     hw.verify(

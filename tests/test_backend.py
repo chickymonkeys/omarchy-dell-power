@@ -31,6 +31,14 @@ BAT = "sys/class/power_supply/BAT0"
 WMI = "sys/class/firmware-attributes/dell-wmi-sysman/attributes"
 PROFILES = "low-power cool quiet balanced balanced-performance performance custom"
 NATIVE = ("Standard", "Fast", "Adaptive", "Trickle", "Custom")
+# Verbatim powerprofilesctl stderr from a DA14260 whose daemon probed before dell-pc registered.
+STALE_PROBE = (
+    "Failed to communicate with power-profiles-daemon: g-io-error-quark: "
+    "GDBus.Error:org.gtk.GDBus.UnmappedGError.Quark._g_2dio_2derror_2dquark.Code15: "
+    "Failed to activate platform driver 'platform_profile': Failed to write to "
+    "acpi_platform_profile: Error writing '/sys/firmware/acpi/platform_profile': "
+    "Operation not supported (15)\n"
+)
 
 
 def put(root, relative, value):
@@ -52,6 +60,9 @@ class FixtureHardware(backend.Hardware):
         self.ppd_available = True
         self.ppd_propagates = True
         self.ppd_fallback_bounce = False
+        # stderr for a failing Power Saver selection; None means it succeeds.
+        self.ppd_saver_failure = None
+        self.ppd_restart_cures = True
         self.native_choices = NATIVE
         super().__init__(
             root=root,
@@ -141,7 +152,17 @@ class FixtureHardware(backend.Hardware):
                 ("* " if p == self.ppd_profile else "  ") + p + ":"
                 for p in ("power-saver", "balanced", "performance")
             )
+        if args == ["/usr/bin/systemctl", "try-restart", "power-profiles-daemon.service"]:
+            # A fresh probe sees every handler; the saved profile is kept.
+            if self.ppd_restart_cures:
+                self.ppd_saver_failure = None
+            return ""
         if len(args) == 3 and args[:2] == ["/usr/bin/powerprofilesctl", "set"]:
+            if self.ppd_saver_failure and args[2] == "power-saver":
+                raise backend.CommandFailed(
+                    "powerprofilesctl failed: " + backend.last_line(self.ppd_saver_failure),
+                    self.ppd_saver_failure,
+                )
             fault = self.effect(None, args[2], command="ppd")
             if fault and fault["effect"] == "skip":
                 return ""
@@ -866,6 +887,106 @@ class ProfileTests(FixtureCase):
         self.assertEqual(self.hw.ppd_profile, "performance")
         self.assertEqual(self.hw.read(self.root / self.intel / "profile"), "performance")
         self.assertEqual(self.hw.read(self.root / self.dell / "profile"), "cool")
+
+    def da14260(self):
+        put(self.root, self.intel + "/name", "SoC Power Slider")
+        put(self.root, self.intel + "/choices", "low-power balanced performance")
+        put(self.root, self.intel + "/profile", "balanced")
+        put(self.root, self.dell + "/choices", "cool quiet balanced performance")
+        put(self.root, self.dell + "/profile", "balanced")
+        put(self.root, "sys/firmware/acpi/platform_profile_choices", "balanced performance")
+        self.hw.ppd_propagates = False
+
+    def daemon_calls(self):
+        return [
+            e[1][1:]
+            for e in self.hw.events
+            if e[0] == "run" and e[1][1] in ("set", "try-restart")
+        ]
+
+    def test_stale_daemon_probe_is_restarted_once_then_power_saver_retried(self):
+        self.da14260()
+        self.hw.ppd_saver_failure = STALE_PROBE
+        result = self.controller.execute(["profile", "quiet", "power-saver"])
+        self.success(result)
+        self.assertEqual(
+            self.daemon_calls(),
+            [
+                ("set", "power-saver"),
+                ("try-restart", "power-profiles-daemon.service"),
+                ("set", "power-saver"),
+            ],
+        )
+        self.assertEqual(result["actual"]["ppd"]["profile"], "power-saver")
+        self.assertEqual(result["actual"]["controllers"][0]["profile"], "low-power")
+        self.assertEqual(result["actual"]["thermal"]["profile"], "quiet")
+
+    def test_stale_probe_after_intermediate_balanced_still_restarts_once(self):
+        self.da14260()
+        put(self.root, self.intel + "/profile", "performance")
+        put(self.root, self.dell + "/profile", "performance")
+        self.hw.ppd_profile = "performance"
+        self.hw.ppd_saver_failure = STALE_PROBE
+        result = self.controller.execute(["profile", "quiet", "power-saver"])
+        self.success(result)
+        self.assertEqual(
+            self.daemon_calls(),
+            [
+                ("set", "balanced"),
+                ("set", "power-saver"),
+                ("try-restart", "power-profiles-daemon.service"),
+                ("set", "power-saver"),
+            ],
+        )
+        self.assertEqual(result["actual"]["controllers"][0]["profile"], "low-power")
+
+    def test_uncured_stale_probe_reports_daemon_cause_and_restarts_only_once(self):
+        self.da14260()
+        self.hw.ppd_saver_failure = STALE_PROBE
+        self.hw.ppd_restart_cures = False
+        result = self.controller.execute(["profile", "quiet", "power-saver"])
+        self.failure(result, True, True)
+        self.assertTrue(result["error"].startswith("powerprofilesctl failed: "))
+        self.assertTrue(result["error"].endswith("Operation not supported (15)"))
+        restarts = [c for c in self.daemon_calls() if c[0] == "try-restart"]
+        self.assertEqual(len(restarts), 1)
+        self.assertEqual(self.hw.ppd_profile, "balanced")
+        self.assertEqual(self.hw.read(self.root / self.intel / "profile"), "balanced")
+        self.assertEqual(self.hw.read(self.root / self.dell / "profile"), "balanced")
+
+    def test_rollback_into_stale_power_saver_never_restarts_the_daemon(self):
+        self.da14260()
+        put(self.root, self.intel + "/profile", "low-power")
+        put(self.root, self.dell + "/profile", "quiet")
+        self.hw.ppd_profile = "power-saver"
+        self.hw.ppd_saver_failure = STALE_PROBE
+        self.hw.fault(self.dell + "/profile", "performance", effect="skip")
+        result = self.controller.execute(["profile", "performance", "performance"])
+        self.failure(result, True, False)
+        self.assertIn("Operation not supported", result["rollback"]["error"])
+        self.assertNotIn("try-restart", [c[0] for c in self.daemon_calls()])
+
+    def test_stale_probe_is_recognised_in_a_translated_daemon_locale(self):
+        self.da14260()
+        self.hw.ppd_saver_failure = STALE_PROBE.replace(
+            "Operation not supported", "Operazione non supportata"
+        )
+        self.success(self.controller.execute(["profile", "quiet", "power-saver"]))
+        self.assertIn(
+            ("try-restart", "power-profiles-daemon.service"), self.daemon_calls()
+        )
+
+    def test_unrelated_daemon_failure_is_reported_without_restart(self):
+        self.da14260()
+        self.hw.ppd_saver_failure = (
+            "Failed to communicate with power-profiles-daemon: "
+            "GDBus.Error:org.freedesktop.DBus.Error.AccessDenied: Not authorized\n"
+        )
+        result = self.controller.execute(["profile", "quiet", "power-saver"])
+        self.failure(result, True, True)
+        self.assertTrue(result["error"].endswith("Not authorized"))
+        self.assertNotIn("try-restart", [c[0] for c in self.daemon_calls()])
+        self.assertEqual(self.hw.read(self.root / self.intel / "profile"), "balanced")
 
     def test_shared_cpu_write_failure_rolls_back_before_changing_dell_mode(self):
         put(self.root, self.intel + "/profile", "low-power")
@@ -1630,20 +1751,42 @@ class ProcessAndDeadlineTests(FixtureCase):
                 hardware.run(["fixture-unused-command"])
         self.assertEqual(process.wait.call_count, 2)
 
-    def test_bounded_subprocess_output_refuses_nonzero_or_oversize(self):
+    def test_bounded_subprocess_output_refuses_oversize(self):
         hardware = backend.Hardware(root=self.root)
-        for output, code in ((b"x" * 16385, 0), (b"failed", 1)):
-            with self.subTest(size=len(output), code=code):
+
+        def process(*args, **kwargs):
+            kwargs["stdout"].write(b"x" * 16385)
+            return mock.Mock(returncode=0, wait=mock.Mock(return_value=0))
+
+        with mock.patch.object(backend.subprocess, "Popen", side_effect=process):
+            with self.assertRaisesRegex(backend.Refused, "output bound"):
+                hardware.run(["fixture-unused-command"])
+
+    def test_failed_subprocess_reports_bounded_tail_of_stderr(self):
+        hardware = backend.Hardware(root=self.root)
+        flood = b"\x1b[31m" + b"x" * 8192 + b"\n"
+        for stderr, ending in (
+            (flood + STALE_PROBE.encode(), "Operation not supported (15)"),
+            (b"", "exit status 1"),
+        ):
+            with self.subTest(ending=ending):
 
                 def process(*args, **kwargs):
-                    kwargs["stdout"].write(output)
-                    return mock.Mock(returncode=code, wait=mock.Mock(return_value=code))
+                    kwargs["stdout"].write(b"ignored")
+                    kwargs["stderr"].write(stderr)
+                    return mock.Mock(returncode=1, wait=mock.Mock(return_value=1))
 
                 with mock.patch.object(
                     backend.subprocess, "Popen", side_effect=process
                 ):
-                    with self.assertRaisesRegex(backend.Refused, "output bound"):
-                        hardware.run(["fixture-unused-command"])
+                    with self.assertRaises(backend.CommandFailed) as caught:
+                        hardware.run(["/usr/bin/powerprofilesctl", "set", "power-saver"])
+                message = str(caught.exception)
+                self.assertTrue(message.startswith("powerprofilesctl failed: "))
+                self.assertTrue(message.endswith(ending), message)
+                self.assertLessEqual(len(message), 240)
+                self.assertTrue(message.isprintable())
+                self.assertLessEqual(len(caught.exception.detail), 4096)
 
     def test_rollback_deadline_rearmed_before_restore_and_skips_ppd_reporting(self):
         self.native()
