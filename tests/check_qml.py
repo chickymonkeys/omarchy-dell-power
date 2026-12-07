@@ -122,6 +122,17 @@ def prepare(directory, fixture="shell.qml"):
         snapshot.parent.mkdir(mode=0o700)
         snapshot.write_text(json.dumps({'version': 1, 'policySnapshots': {}, 'policyState': {'episode': False, 'lastSource': 'ac', 'suspended': {'profile': False, 'brightness': False}}}))
         snapshot.chmod(0o600)
+    if fixture == 'history.qml':
+        # Omarchy's battery service turned off, as the source automation needs,
+        # after it saved an hour of its own two hours ago.
+        config = root / 'home/.config/omarchy/shell.json'
+        config.parent.mkdir(parents=True)
+        config.write_text(json.dumps({'version': 1, 'bar': {'layout': {'right': [{'id': 'io.github.nipsen.dell-power'}]}},
+                                      'disabledPlugins': ['omarchy.battery', 'omarchy.polkit']}))
+        now = int(time.time())
+        usage = root / 'state/omarchy/battery/usage.json'
+        usage.parent.mkdir(parents=True)
+        usage.write_text(json.dumps({str(now - now % 3600 - 7200): {'screen': 1800, 'plugged': 0, 'used': 4, 'level': 91}}) + '\n')
     if fixture == 'ipc-stale.qml':
         config = root / 'home/.config/omarchy/shell.json'
         config.parent.mkdir(parents=True)
@@ -164,6 +175,12 @@ def run_fixture(fixture):
             print('Fixture operations:', [(x['operation'], x['args']) for x in commands])
             print('Forbidden fixture operations:', forbidden)
             raise SystemExit('Offscreen behavioral checks failed')
+        usage = root / 'state/omarchy/battery/usage.json'
+        if fixture == 'history.qml':
+            assert usage.read_text() == '{"sentinel":true}\n', 'the file is left to the service once it is on'
+            print('Battery history kept while Omarchy\'s service is off: ' + str(len(evidence['passed'])) + ' assertions')
+            return
+        assert not usage.exists(), 'nothing keeps the history while Omarchy\'s service may be running'
         snapshot = root / 'state/dell-power/snapshots.json'
         saved = json.loads(snapshot.read_text())
         if fixture == 'shell.qml':
@@ -206,6 +223,7 @@ def run_fixture(fixture):
 def run_ui_fixture():
     with tempfile.TemporaryDirectory(prefix='dell-qml-ui-') as directory:
         root, env = prepare(directory, 'ui.qml')
+        seeded = (root / 'state/omarchy/battery/usage.json').read_text()
         result = subprocess.run(['qs', '--no-color', '-p', str(root)], env=env,
                                 capture_output=True, text=True, timeout=40)
         output = result.stdout + result.stderr
@@ -219,6 +237,7 @@ def run_ui_fixture():
         if evidence['failed']:
             print(output[:16000])
             raise SystemExit('Rendered UI assertions failed')
+        assert (root / 'state/omarchy/battery/usage.json').read_text() == seeded, 'the service\'s file is only read while the service may run'
         commands = [json.loads(line) for line in (root / 'commands.jsonl').read_text().splitlines()]
         assert all(c['operation'] in {'status', 'status-live', 'battery-info', 'profile-list', 'sensors', 'power-chain',
                                       'charge-thresholds', 'charge-protect', 'profile'} for c in commands)
@@ -357,6 +376,7 @@ def main():
     run_fixture('shell.qml')
     run_fixture('actions.qml')
     run_fixture('automation.qml')
+    run_fixture('history.qml')
     run_ui_fixture()
     run_ipc_fixture()
     run_ipc_fixture('ipc-stale.qml')

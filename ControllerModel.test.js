@@ -63,4 +63,38 @@ assert.deepEqual(M.orderProfiles(["custom", "balanced"]), ["balanced", "custom"]
 assert.equal(M.sameList(["a", "b"], ["a", "b"]), true);
 assert.equal(M.sameList(["a", "b"], ["b", "a"]), false);
 assert.equal(M.sameList([], null), false);
+function same(name, actual, expected) { assert.deepEqual(JSON.parse(JSON.stringify(actual)), JSON.parse(JSON.stringify(expected)), name) }
+// ---- keeping the history while Omarchy's battery service is off ----
+const HOUR = 1796479200, NOW = HOUR + 1200
+const at = (seconds, plugged, screenOn, level) => ({ at: seconds, plugged, screenOn, level })
+const first = M.recordUsage({}, null, at(HOUR - 60, true, true, 80), 90)
+same("record: a first record keeps only the level", first[HOUR - 3600], { screen: 0, plugged: 0, used: 0, level: 80 })
+const across = M.recordUsage(first, at(HOUR - 60, true, true, 80), at(HOUR + 30, false, true, 79.5), 90)
+same("record: time splits at the hour", [across[HOUR - 3600].screen, across[HOUR - 3600].plugged, across[HOUR].screen, across[HOUR].plugged],
+  [60, 60, 30, 30])
+same("record: a drop counts as used in the hour it shows", [across[HOUR].used, across[HOUR].level], [0.5, 79.5])
+const asleep = M.recordUsage({}, at(HOUR + 60, true, true, 70), at(HOUR + 960, true, true, 70), 90)
+same("record: a suspend is screen-off, and plugged only if plugged at both ends", [asleep[HOUR].screen, asleep[HOUR].plugged], [0, 900])
+const unplugged = M.recordUsage({}, at(HOUR + 60, true, true, 70), at(HOUR + 960, false, true, 60), 90)
+same("record: a suspend that ends unplugged counts no plugged time", [unplugged[HOUR].plugged, unplugged[HOUR].used], [0, 10])
+const screenOff = M.recordUsage({}, at(HOUR + 60, false, false, 70), at(HOUR + 90, false, true, 70), 90)
+same("record: screen-off time is not screen-on time", screenOff[HOUR].screen, 0)
+same("record: hours past the window are dropped",
+  Object.keys(M.recordUsage({ [HOUR - 24 * 3600]: { screen: 1, plugged: 1, used: 1, level: 1 } }, null, at(NOW, false, true, 50), 90)),
+  [String(HOUR)])
+
+// The same steps through Omarchy's own copy, where it is installed.
+const omarchyModel = "/usr/share/omarchy/shell/plugins/services/battery/BatteryModel.js"
+if (require("fs").existsSync(omarchyModel)) {
+  const Omarchy = require(omarchyModel)
+  const steps = [at(HOUR - 7200, true, true, 90), at(HOUR - 7170, true, true, 90), at(HOUR - 3605, false, true, 88),
+    at(HOUR - 3590, false, false, 87.5), at(HOUR - 1000, false, true, 81), at(HOUR + 40, true, true, 79), at(NOW, true, true, 84)]
+  let ours = {}, theirs = {}, held = null
+  for (const step of steps) {
+    ours = M.recordUsage(ours, held, step, 90)
+    theirs = Omarchy.recordUsage(theirs, held, step, 90)
+    held = step
+  }
+  same("record: the same tally as Omarchy's battery service", ours, theirs)
+}
 console.log("Controller settings, guards, canonical state and ownership checks passed.");

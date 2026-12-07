@@ -150,8 +150,50 @@ function sameList(a, b) {
 function validSnapshot(s) {
   return s && typeof s === "object" && s.before && s.applied;
 }
+// Battery history while Omarchy's battery service is off (Controller.qml):
+// the service's own tally (shell/plugins/services/battery/BatteryModel.js,
+// recordUsage), copied unchanged so a file kept here reads exactly as one the
+// service kept. `held` is what has been true since the last record and `now`
+// what is true at this one: { at, plugged, screenOn, level }, at in epoch
+// seconds. Records further apart than maxGap span a suspend: the screen was
+// off for it, and it was on external power only if it was at both ends.
+function recordUsage(hours, held, now, maxGap) {
+  var current = now.at - now.at % 3600
+  var oldest = current - 23 * 3600
+  var next = {}
+  for (var key in hours) if (Number(key) >= oldest && Number(key) <= current) next[key] = hours[key]
+
+  var slept = held && now.at - held.at > maxGap
+  var plugged = held && held.plugged && (!slept || now.plugged)
+  var screenOn = held && held.screenOn && !slept
+  if (plugged || screenOn) {
+    var end
+    for (var t = Math.max(held.at, oldest); t < now.at; t = end) {
+      var start = t - t % 3600
+      end = Math.min(start + 3600, now.at)
+      var hour = next[start] || { screen: 0, plugged: 0 }
+      next[start] = {
+        screen: hour.screen + (screenOn ? end - t : 0),
+        plugged: hour.plugged + (plugged ? end - t : 0),
+        used: hour.used,
+        level: hour.level
+      }
+    }
+  }
+
+  var last = next[current] || { screen: 0, plugged: 0 }
+  next[current] = {
+    screen: last.screen,
+    plugged: last.plugged,
+    // A drop since a record older than the window is mostly older drain.
+    used: (last.used || 0) + (held && held.at >= oldest ? Math.max(0, held.level - now.level) : 0),
+    level: now.level
+  }
+  return next
+}
 if (typeof module !== "undefined")
   module.exports = {
+    recordUsage: recordUsage,
     defaults: defaults,
     canonical: canonical,
     sameCharge: sameCharge,

@@ -2,6 +2,7 @@ import QtQuick
 import Quickshell
 import Quickshell.Io
 import Quickshell.Services.UPower
+import qs.Commons as Commons
 import "Model.js" as Model
 import "ControllerModel.js" as Logic
 import "PolicyModel.js" as Policy
@@ -87,6 +88,34 @@ Item {
   // {hours, at}, or null while nothing readable was found.
   property var usageHistory: null
   onSamplingHistoryChanged: if (!samplingHistory) usageHistory = null
+  // The source automation needs that service off (state.py, ownership), and
+  // with it off nothing keeps the file. While it is listed in shell.json's
+  // disabledPlugins, the Controller keeps the same file as the service does:
+  // with its tally (ControllerModel.recordUsage), on its triggers, answering
+  // the screen off/on reports omarchy-brightness-display sends it. One writer:
+  // a running service is never disabled, so the two never share the file.
+  property bool omarchyBatteryOff: false
+  readonly property bool recordingHistory: omarchyBatteryOff && featureVisible("batteryHistory")
+  property var usageTally: ({})
+  property var usageHeld: null
+  property bool screenOn: true
+  onRecordingHistoryChanged: if (!recordingHistory) { recordUsage(true); usageHeld = null; usageTally = ({}); screenOn = true }
+  function recordUsage(save) {
+    var d = UPower.displayDevice
+    if (!d || !d.isPresent || usageWriter.path === "") return
+    var now = {at: Math.floor(Date.now() / 1000), plugged: !UPower.onBattery, screenOn: screenOn,
+      level: Math.round(d.percentage * 1000) / 10}
+    if (!usageHeld) usageTally = Model.parseUsage(usageWriter.text(), now.at) || {}
+    var newHour = !usageHeld || Math.floor(now.at / 3600) !== Math.floor(usageHeld.at / 3600)
+    usageTally = Logic.recordUsage(usageTally, usageHeld, now, 90)
+    usageHeld = now
+    if (save || newHour) usageWriter.setText(JSON.stringify(usageTally) + "\n")
+  }
+  function setScreenOn(on) {
+    if (screenOn === on) return
+    screenOn = on
+    recordUsage(true)
+  }
 
   function featureEnabled(name) { return settings[name + "Enabled"] === true }
   function featureVisible(name) { return settings[name + "Visible"] === true }
@@ -151,6 +180,7 @@ Item {
   function json(raw) { try { return JSON.parse(raw) } catch(e) { return null } }
   function loadCanonical(raw) {
     var config = json(raw)
+    omarchyBatteryOff = !!config && Array.isArray(config.disabledPlugins) && config.disabledPlugins.indexOf("omarchy.battery") !== -1
     if (!config || config.version !== 1 || !config.bar) { canonicalFileLoaded = false; return }
     canonicalFileLoaded = true
     acceptCanonical(Logic.canonical(config.bar, pluginId))
@@ -178,7 +208,11 @@ Item {
     if (!statusProc.running && !busy) statusProc.running = true
     if (!batteryProc.running) batteryProc.running = true
     if (!profilesProc.running) profilesProc.running = true
-    if (samplingHistory) usageFile.reload()
+    // Kept here, the file is saved a few times an hour: show the tally itself.
+    if (samplingHistory) {
+      if (recordingHistory && usageHeld) acceptUsage(JSON.stringify(usageTally))
+      else usageFile.reload()
+    }
   }
   function acceptUsage(text) {
     if (!samplingHistory) return
@@ -526,6 +560,7 @@ Item {
   }
   onFlowAvailableChanged: if (!flowAvailable) { lastPowerChain = null; lastPowerChainAt = 0 }
   Component.onCompleted: { bridgeInFlight = true; bridgeProc.running = true }
+  Component.onDestruction: recordUsage(true)
   IpcHandler {
     target: root.pluginId
     function open(): void { root.panelCommand("open") }
@@ -542,7 +577,7 @@ Item {
     function diagnostics(): string {
       return JSON.stringify({loaded: root.loaded, probed: root.probed, helperCompatible: root.helperCompatible,
         busy: root.busy, queueLength: root.queue.length, panelCount: Object.keys(root.panels).length,
-        anyOpen: root.anyOpen, samplingSensors: root.samplingSensors, samplingFlow: root.samplingFlow, samplingHistory: root.samplingHistory,
+        anyOpen: root.anyOpen, samplingSensors: root.samplingSensors, samplingFlow: root.samplingFlow, samplingHistory: root.samplingHistory, recordingHistory: root.recordingHistory,
         sensorSamples: root.sensorSamples, flowSamples: root.flowSamples, fans: root.fans, temps: root.temps,
         powerChain: root.powerChain, settings: root.settings, status: root.status, ownership: root.ownership,
         policyReason: root.policyReason, policyState: root.policyState, onBattery: UPower.onBattery,
@@ -576,11 +611,11 @@ Item {
   }
   Connections {
     target: UPower
-    function onOnBatteryChanged() { root.batteryEvent() }
+    function onOnBatteryChanged() { root.recordUsage(true); root.batteryEvent() }
   }
   Connections {
     target: UPower.displayDevice
-    function onPercentageChanged() { root.batteryEvent() }
+    function onPercentageChanged() { root.recordUsage(false); root.batteryEvent() }
     function onStateChanged() { root.batteryEvent() }
   }
   Timer {
@@ -597,6 +632,14 @@ Item {
   }
   Timer { interval: 5000; running: root.samplingSensors; repeat: true; onTriggered: if (!sensorProc.running) sensorProc.running = true }
   Timer { interval: 5000; running: root.samplingFlow; repeat: true; onTriggered: if (!flowProc.running) flowProc.running = true }
+  // The battery service's own check: every 30 s, saving on a new hour.
+  Timer { interval: 30000; running: root.recordingHistory; repeat: true; triggeredOnStart: true; onTriggered: root.recordUsage(false) }
+  // Its IPC target, taken only while it is off; the shell's other calls to
+  // it (refreshPowerProfile, refreshChargeLimit) are quiet and may fail.
+  Commons.ShellIpc {
+    target: root.recordingHistory ? "battery" : ""
+    function screen(state: string): void { root.setScreenOn(state !== "off") }
+  }
   Timer { id: actionDone; interval: 150; onTriggered: root.finishAction() }
   Timer { id: bridgeDone; interval: 10; onTriggered: root.runBridge() }
   Process {
@@ -681,8 +724,16 @@ Item {
     id: usageFile
     path: root.samplingHistory ? root.usagePath : ""
     blockAllReads: true; printErrors: false
-    onLoaded: root.acceptUsage(text())
-    onLoadFailed: root.usageHistory = null
+    // While the tally is kept here, it is newer than the file.
+    onLoaded: if (!(root.recordingHistory && root.usageHeld)) root.acceptUsage(text())
+    onLoadFailed: if (!(root.recordingHistory && root.usageHeld)) root.usageHistory = null
+  }
+  // Open from the first record until the last one is saved, so turning the
+  // recording off still saves the time since the last check.
+  FileView {
+    id: usageWriter
+    path: root.recordingHistory || root.usageHeld !== null ? root.usagePath : ""
+    blockAllReads: true; atomicWrites: true; printErrors: false
   }
   Timer {
     interval: 100; repeat: true
