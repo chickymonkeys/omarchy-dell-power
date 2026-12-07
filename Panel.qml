@@ -39,7 +39,6 @@ Panel {
     var n = Number(v)
     return isFinite(n) && n > 0 ? Math.min(60, Math.round(n)) : 5
   }
-  readonly property bool dellSupported: dellStatus !== null && dellStatus.ok && dellStatus.dell
   readonly property bool dellThresholdsReady: capability("thresholds") && featureShown("thresholds") && dellStatus && dellStatus.hasThresholds
   readonly property bool dellWmiReady: capability("charging") && featureShown("charging")
   readonly property bool usbPowerShareReady: capability("usb") && featureShown("usb") && dellStatus && dellStatus.usbPowerShare !== ""

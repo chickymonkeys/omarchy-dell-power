@@ -102,14 +102,6 @@ const DELL_GAP = 5
 
 const DELL_MODES = ["Standard", "Express", "Adaptive", "PrimAcUse", "Custom"]
 
-const DELL_MODE_INFO = {
-  Standard: "Charges to 100% at normal rate",
-  Express: "Fast charge to 100%",
-  Adaptive: "100% based on usage patterns (learning)",
-  PrimAcUse: "Primary AC use — reduced ceiling",
-  Custom: "Applies your charge thresholds (start → stop)"
-}
-
 function dellClampStart(value) {
   var v = Math.round(Number(value))
   if (!isFinite(v)) return DELL_START_MIN
@@ -121,17 +113,6 @@ function dellClampEnd(value, start) {
   if (!isFinite(v)) return DELL_END_MAX
   var floor = Math.max(DELL_END_MIN, dellClampStart(start) + DELL_GAP)
   return Math.max(floor, Math.min(DELL_END_MAX, v))
-}
-
-function dellStepStart(value, delta, step) {
-  return dellClampStart(dellClampStart(value) + delta * step)
-}
-
-// Steps the end threshold while preserving end >= start + 5. Returns the
-// requested stepped value clamped so that the invariant always holds.
-function dellStepEnd(value, start, delta, step) {
-  var cur = dellClampEnd(value, start)
-  return dellClampEnd(cur + delta * step, start)
 }
 
 // A duration in the form Omarchy's battery status uses: "<1m", "45m", "3h",
@@ -194,11 +175,6 @@ function batteryTimeText(device, states, targetPercent) {
   return timeToThresholdText(targetPercent, energy / capacity, capacity, rate)
 }
 
-// end for a given start, adjusted to preserve the invariant.
-function dellEndForStart(start, end) {
-  return dellClampEnd(end, start)
-}
-
 // ---- Thermal profiles (platform_profile) ---------------------------------
 // The kernel's platform_profile names in the order they are shown. A laptop
 // lists the ones its firmware supports: Alienware laptops offer cool, quiet,
@@ -206,9 +182,6 @@ function dellEndForStart(start, end) {
 // it) and custom (the fans follow their boost values).
 
 const THERMAL_ORDER = ["low-power", "cool", "quiet", "balanced", "balanced-performance", "performance", "custom"]
-
-// The profiles power-profiles-daemon's three modes already reach.
-const PPD_REACHABLE = ["low-power", "balanced", "performance"]
 
 // Icons are Material Design codepoints of the Nerd Font (md-leaf, md-snowflake,
 // md-weather_night, md-scale_balance, md-speedometer_medium, md-rocket_launch,
@@ -228,12 +201,6 @@ const PROFILE_RE = /^[a-z-]{1,32}$/
 function thermalChoices(thermal) {
   var list = thermal && Array.isArray(thermal.choices) ? thermal.choices : []
   return THERMAL_ORDER.filter(function (p) { return list.indexOf(p) >= 0 })
-}
-
-// Whether the firmware offers modes power-profiles-daemon cannot reach, which is
-// when a picker of its own is worth showing.
-function thermalExtended(thermal) {
-  return thermalChoices(thermal).some(function (p) { return PPD_REACHABLE.indexOf(p) < 0 })
 }
 
 function thermalLabel(name) {
@@ -551,19 +518,14 @@ if (typeof module !== "undefined") {
     DELL_END_MAX: DELL_END_MAX,
     DELL_GAP: DELL_GAP,
     DELL_MODES: DELL_MODES,
-    DELL_MODE_INFO: DELL_MODE_INFO,
     dellClampStart: dellClampStart,
     dellClampEnd: dellClampEnd,
-    dellStepStart: dellStepStart,
-    dellStepEnd: dellStepEnd,
     durationText: durationText,
     timeToThresholdText: timeToThresholdText,
     chargeTargetPercent: chargeTargetPercent,
     batteryTimeText: batteryTimeText,
-    dellEndForStart: dellEndForStart,
     THERMAL_ORDER: THERMAL_ORDER,
     thermalChoices: thermalChoices,
-    thermalExtended: thermalExtended,
     thermalLabel: thermalLabel,
     thermalIcon: thermalIcon,
     thermalTip: thermalTip,
