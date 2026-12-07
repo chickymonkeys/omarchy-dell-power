@@ -36,6 +36,14 @@ PROFILES = {
 }
 PPD = {"power-saver", "balanced", "performance"}
 ENV = {"PATH": "/usr/bin:/bin", "LANG": "C", "LC_ALL": "C"}
+# The daemon's two properties in one call on the system bus: a few milliseconds,
+# where powerprofilesctl get and list start two Python programs (~0.4 s of CPU)
+# on every status read and every check of a profile switch.
+PPD_BUS = (
+    "/usr/bin/busctl", "--system", "--json=short", "get-property",
+    "org.freedesktop.UPower.PowerProfiles", "/org/freedesktop/UPower/PowerProfiles",
+    "org.freedesktop.UPower.PowerProfiles", "ActiveProfile", "Profiles",
+)
 
 
 class Refused(Exception):
@@ -342,13 +350,18 @@ class Hardware:
 
     def ppd(self):
         try:
-            active = self.run(["/usr/bin/powerprofilesctl", "get"])
-            listed = self.run(["/usr/bin/powerprofilesctl", "list"])
-            choices = [
-                m
-                for m in sorted(PPD)
-                if re.search(r"(?:^|\n)\s*\*?\s*" + re.escape(m) + r":", listed)
-            ]
+            try:
+                active, names = self.ppd_bus()
+            except (OSError, Refused, ValueError):
+                # A busctl without --json; the daemon's own client agrees.
+                active = self.run(["/usr/bin/powerprofilesctl", "get"])
+                listed = self.run(["/usr/bin/powerprofilesctl", "list"])
+                names = {
+                    m
+                    for m in PPD
+                    if re.search(r"(?:^|\n)\s*\*?\s*" + re.escape(m) + r":", listed)
+                }
+            choices = [m for m in sorted(PPD) if m in names]
             return {
                 "available": active in PPD and active in choices,
                 "profile": active if active in PPD else None,
@@ -356,6 +369,23 @@ class Hardware:
             }
         except (OSError, Refused):
             return {"available": False, "profile": None, "choices": []}
+
+    def ppd_bus(self):
+        values = []
+        for line in self.run(list(PPD_BUS)).splitlines():
+            value = json.loads(line)
+            if not isinstance(value, dict):
+                raise ValueError("Unexpected busctl output")
+            values.append(value.get("data"))
+        if len(values) != 2 or not isinstance(values[0], str) or not isinstance(values[1], list):
+            raise ValueError("Unexpected busctl output")
+        names = set()
+        for entry in values[1]:
+            name = entry.get("Profile") if isinstance(entry, dict) else None
+            name = name.get("data") if isinstance(name, dict) else None
+            if isinstance(name, str):
+                names.add(name)
+        return values[0], names
 
     def set_ppd(self, profile, heal=True):
         before = self.ppd()

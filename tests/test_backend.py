@@ -63,6 +63,8 @@ class FixtureHardware(backend.Hardware):
         # stderr for a failing Power Saver selection; None means it succeeds.
         self.ppd_saver_failure = None
         self.ppd_restart_cures = True
+        # busctl output: "json", "plain" (no --json support) or "garbled".
+        self.busctl = "json"
         self.native_choices = NATIVE
         super().__init__(
             root=root,
@@ -145,6 +147,25 @@ class FixtureHardware(backend.Hardware):
         self.events.append(("run", tuple(args)))
         if not self.ppd_available:
             raise OSError("Fixture has no powerprofilesctl")
+        if args == list(backend.PPD_BUS):
+            if self.busctl == "plain":
+                raise backend.CommandFailed("busctl failed: unrecognized option '--json=short'")
+            if self.busctl == "garbled":
+                return 's "%s"' % self.ppd_profile
+            return "\n".join(
+                [
+                    json.dumps({"type": "s", "data": self.ppd_profile}),
+                    json.dumps(
+                        {
+                            "type": "aa{sv}",
+                            "data": [
+                                {"Profile": {"type": "s", "data": p}, "Driver": {"type": "s", "data": "placeholder"}}
+                                for p in ("power-saver", "balanced", "performance")
+                            ],
+                        }
+                    ),
+                ]
+            )
         if args == ["/usr/bin/powerprofilesctl", "get"]:
             return self.ppd_profile
         if args == ["/usr/bin/powerprofilesctl", "list"]:
@@ -416,6 +437,22 @@ class DiscoveryTests(FixtureCase):
         self.assertEqual(status["sensors"], {"fans": [], "temps": []})
         self.assertFalse(any(status["capabilities"].values()))
         self.assertIsNone(status["battery"]["energyFullWh"])
+
+    def test_daemon_state_is_one_bus_read_without_powerprofilesctl(self):
+        self.hw.ppd_profile = "performance"
+        expected = {"available": True, "profile": "performance", "choices": ["balanced", "performance", "power-saver"]}
+        self.assertEqual(self.hw.status()["ppd"], expected)
+        runs = [event[1][0] for event in self.hw.events if event[0] == "run"]
+        self.assertEqual(runs, ["/usr/bin/busctl"])
+
+    def test_busctl_without_json_or_unreadable_output_falls_back_to_powerprofilesctl(self):
+        expected = {"available": True, "profile": "balanced", "choices": ["balanced", "performance", "power-saver"]}
+        for output in ("plain", "garbled"):
+            with self.subTest(output=output):
+                self.hw.busctl, self.hw.events = output, []
+                self.assertEqual(self.hw.ppd(), expected)
+                runs = [event[1] for event in self.hw.events if event[0] == "run"]
+                self.assertEqual(runs[1:], [("/usr/bin/powerprofilesctl", "get"), ("/usr/bin/powerprofilesctl", "list")])
 
     def test_ambiguous_non_dell_controllers_do_not_select_arbitrary_driver(self):
         self.thermal(0, "intel_pstate")
