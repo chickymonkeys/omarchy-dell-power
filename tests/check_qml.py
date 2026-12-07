@@ -73,8 +73,8 @@ def prepare(directory, fixture="shell.qml"):
     fixture_status['brightness'] = 500
     fixture_status['brightnessMax'] = 1000
     (root / 'status.json').write_text(json.dumps(fixture_status))
-    (root / 'flags.json').write_text(json.dumps({'actions': fixture in ('actions.qml', 'ui.qml', 'automation.qml'), 'isolated-ownership': fixture.startswith('ipc'), 'source-automation': fixture == 'automation.qml', 'measure-delay': fixture == 'ui.qml'}))
-    if fixture in ('actions.qml', 'automation.qml') or fixture.startswith('ipc'):
+    (root / 'flags.json').write_text(json.dumps({'actions': fixture in ('actions.qml', 'ui.qml', 'automation.qml', 'closed.qml'), 'isolated-ownership': fixture.startswith('ipc'), 'source-automation': fixture in ('automation.qml', 'closed.qml'), 'measure-delay': fixture == 'ui.qml'}))
+    if fixture in ('actions.qml', 'automation.qml', 'closed.qml') or fixture.startswith('ipc'):
         (plugin / 'state.py').rename(plugin / 'real_state.py')
         shutil.copy2(ROOT / 'tests/qml/bridge.py', plugin / 'state.py')
         shutil.copy2(ROOT / 'tests/qml/control.py', root / 'fixture-control.py')
@@ -100,6 +100,10 @@ def prepare(directory, fixture="shell.qml"):
     if fixture == 'ipc-stale.qml':
         text = text.replace('  id: root\n', '  id: root\n  property bool fixtureDropNotification: false\n', 1)
         text = text.replace('onFileChanged: reload()', 'onFileChanged: if (!root.fixtureDropNotification) reload()')
+    if fixture == 'closed.qml':
+        # The poll at 500 ms, so idle and open spans take a few seconds.
+        if text.count('interval: 10000; running: true') != 1: raise AssertionError('Poll timer not found')
+        text = text.replace('interval: 10000; running: true', 'interval: 500; running: true')
     controller.write_text(text)
     for name in ('home', 'state', 'config', 'cache', 'runtime'):
         (root / name).mkdir(mode=0o700)
@@ -117,7 +121,7 @@ def prepare(directory, fixture="shell.qml"):
         usage.parent.mkdir(parents=True)
         usage.write_text(json.dumps({str(hour - ago * 3600): {'screen': screen, 'plugged': plugged, 'used': used, 'level': level}
                                      for ago, (level, plugged, screen, used) in tallies.items()}) + '\n')
-    if fixture == 'automation.qml':
+    if fixture in ('automation.qml', 'closed.qml'):
         snapshot = root / 'state/dell-power/snapshots.json'
         snapshot.parent.mkdir(mode=0o700)
         snapshot.write_text(json.dumps({'version': 1, 'policySnapshots': {}, 'policyState': {'episode': False, 'lastSource': 'ac', 'suspended': {'profile': False, 'brightness': False}}}))
@@ -167,7 +171,7 @@ def run_fixture(fixture):
         errors = [line for line in output.splitlines() if re.search(r'(TypeError|ReferenceError|ASSERTION FAILED|Cannot assign|Unable to assign|Duplicate IPC|Handler was registered but will not be used|Binding loop)', line)]
         commands = [json.loads(line) for line in (root / 'commands.jsonl').read_text().splitlines()]
         allowed = {'status', 'status-live', 'sensors', 'power-chain', 'battery-info', 'profile-list'}
-        if fixture in ('actions.qml', 'automation.qml'):
+        if fixture in ('actions.qml', 'automation.qml', 'closed.qml'):
             allowed |= {'charge-protect', 'charge-mode', 'charge-restore', 'profile', 'profile-owned', 'profile-owned-state', 'profile-restore-state', 'brightness-owned', 'brightness-restore'}
         forbidden = [item for item in commands if item['operation'] not in allowed]
         if evidence['failed'] or errors or forbidden:
@@ -195,6 +199,9 @@ def run_fixture(fixture):
             assert [m['operation'] for m in mutations] == ['profile-owned-state', 'profile-owned-state', 'profile', 'profile-owned-state', 'profile-owned-state'], 'automation uses fresh controller ownership guards'
             assert (root / 'state/omarchy/powerprofiles/battery').read_text().strip() == 'performance', 'ordinary manual preference remains persistent'
             assert saved['policySnapshots'] == {}, 'source automation does not claim saver restoration snapshots'
+        elif fixture == 'closed.qml':
+            writes = [item['args'][1:3] for item in commands if item['operation'] == 'profile-owned-state']
+            assert writes == [['balanced', 'balanced'], ['cool', 'power-saver'], ['quiet', 'balanced'], ['balanced', 'balanced']], 'each closed-panel decision writes once'
         else:
             mutations = [item for item in commands if item['operation'] not in {'status', 'status-live', 'battery-info', 'profile-list'}]
             assert sum(item['operation'] == 'charge-protect' for item in mutations) == 1, 'failed preflight must not reach helper'
@@ -376,6 +383,7 @@ def main():
     run_fixture('shell.qml')
     run_fixture('actions.qml')
     run_fixture('automation.qml')
+    run_fixture('closed.qml')
     run_fixture('history.qml')
     run_ui_fixture()
     run_ipc_fixture()

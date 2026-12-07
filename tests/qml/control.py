@@ -15,6 +15,7 @@ if len(sys.argv) == 3 and sys.argv[1] in {
     "fail-save",
     "fail-charge",
     "fail-remember",
+    "fail-status",
     "actions",
 }:
     flags[sys.argv[1]] = sys.argv[2] == "on"

@@ -204,8 +204,19 @@ Item {
     canonicalReadRetries = 20
     canonicalConfig.reload()
   }
+  // The bar shows only UPower, so with the panels closed nothing is polled:
+  // a policy decides on a status read for it (evaluatePolicies), as fresh as
+  // the open panel's poll keeps it. statusAt is when the last one landed.
+  property double statusAt: 0
+  property bool policyWaiting: false
+  // A read that failed after the helper had answered is retried even closed,
+  // so the next open does not show the setup card.
+  property bool statusRetry: false
+  function policiesOn() { return featureEnabled("automation") || featureEnabled("saver") }
+  function awaitStatus() { policyWaiting = true; refreshStatus() }
+  function refreshStatus() { if (!statusProc.running && !busy) statusProc.running = true }
   function refresh() {
-    if (!statusProc.running && !busy) statusProc.running = true
+    refreshStatus()
     if (!batteryProc.running) batteryProc.running = true
     if (!profilesProc.running) profilesProc.running = true
     // Kept here, the file is saved a few times an hour: show the tally itself.
@@ -236,7 +247,7 @@ Item {
       error = "Update the Dell Power helper: incompatible protocol"
       return
     }
-    helperCompatible = true; helperOutdated = false; probed = true; status = obj
+    helperCompatible = true; helperOutdated = false; probed = true; status = obj; statusAt = Date.now(); statusRetry = false
     dellStatus = Model.parseDellStatus(JSON.stringify(obj))
     if (obj.ppd && obj.ppd.available) setProfiles(obj.ppd.choices, obj.ppd.profile)
     if (protectionSnapshot && !(busy && currentAction && currentAction.meta.protection)
@@ -436,6 +447,11 @@ Item {
     enqueue(args, kind === "profile" ? "thermal" : "brightness", {restore: true, restorePolicy: kind, policy: automatic ? "saver" : ""})
   }
   function evaluatePolicies() {
+    // An older status is read first, and the decision taken when it lands
+    // (updateStatus); the poll timer retries a read that failed.
+    if (loaded && policiesArmed && policiesOn() && !helperOutdated
+        && (!status || Date.now() - statusAt > poll.interval * 1.5)) { awaitStatus(); return }
+    policyWaiting = false
     if (!loaded || !status || !helperCompatible || !policiesArmed) {
       policyReason = !policiesArmed ? "Policies wait for an explicit enable or a battery event after loading." : "Waiting for verified status and snapshots."
       policyAttention = false
@@ -544,7 +560,13 @@ Item {
         policyState = Object.assign({}, policyState, {lastSource: ""})
       }
       refresh()
-    } else if (bridgeOperation === "ownership") { ownership = data.ownership; evaluatePolicies() }
+    } else if (bridgeOperation === "ownership") {
+      // Asked every 30 s: the policies are weighed again, which reads the
+      // status, only when the answer changed or after a resume.
+      var changed = JSON.stringify(data.ownership) !== JSON.stringify(ownership)
+      ownership = data.ownership
+      if (changed || resumePending) evaluatePolicies()
+    }
     else if (bridgeOperation === "save" && preparedAction && activeSaveText === preparedStateText) {
       var ready = preparedAction; preparedAction = null
       launchAction(ready)
@@ -594,7 +616,9 @@ Item {
     var current = JSON.stringify([UPower.onBattery, d.state, d.percentage])
     if (batteryBaseline && current !== batteryBaseline && loaded && probed) policiesArmed = true
     batteryBaseline = current
-    refresh()
+    // Open, every reading; closed, only the status a policy decides on.
+    if (anyOpen) refresh()
+    else if (policiesOn()) awaitStatus()
   }
   function resumeEvent() {
     resumePending = true; policiesArmed = true
@@ -618,12 +642,17 @@ Item {
     function onPercentageChanged() { root.recordUsage(false); root.batteryEvent() }
     function onStateChanged() { root.batteryEvent() }
   }
+  // Always ticking, to notice a resume by the gap; it reads only for an open
+  // panel, the status a policy decision is waiting on, or one that failed.
   Timer {
+    id: poll
     interval: 10000; running: true; repeat: true; triggeredOnStart: false
     onTriggered: {
       var now = Date.now()
       if (root.lastPoll && now - root.lastPoll > 45000) root.resumeEvent()
-      root.lastPoll = now; root.refresh()
+      root.lastPoll = now
+      if (root.anyOpen) root.refresh()
+      else if ((root.policyWaiting || root.statusRetry) && !root.helperOutdated) root.refreshStatus()
     }
   }
   Timer {
@@ -654,7 +683,10 @@ Item {
     stdout: CappedCollector { proc: statusProc; onFinished: function(t) { root.updateStatus(t) } }
     onExited: function(exitCode, exitStatus) {
       root.probed = true
-      if (exitCode !== 0) { root.helperCompatible = false; root.status = null; root.dellStatus = null }
+      if (exitCode !== 0) {
+        root.statusRetry = root.statusRetry || root.helperCompatible
+        root.helperCompatible = false; root.status = null; root.dellStatus = null
+      }
       if (root.status && root.status.dell && (root.status.needsPrivilegedStatus || root.status.backend === "sysman") && !rootStatusProc.running) rootStatusProc.running = true
     }
   }

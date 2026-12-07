@@ -78,7 +78,10 @@ ShellRoot {
       if (fixture.settle > 0) { fixture.settle--; return }
       var scroll = fixture.find(panel, "panelScroll")
       if (fixture.stage === 0 && c.loaded && c.helperCompatible) {
+        // Read hours ago, before the panel closed: the hero shows UPower's.
+        c.batteryInfo = Object.assign({}, c.batteryInfo, {percentage: "12%"})
         panel.open()
+        fixture.check(fixture.find(panel, "heroPercent").text === "67%", "an opening panel shows the battery level now")
         fixture.settle = 4
         fixture.stage = 1
       } else if (fixture.stage === 1) {

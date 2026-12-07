@@ -700,8 +700,11 @@ Panel {
 
           Text {
             id: heroPercent
+            objectName: "heroPercent"
             textFormat: Text.PlainText
-            text: root.batteryInfo.percentage || "—"
+            // UPower's, as the bar's label: the panel's other readings are
+            // only refreshed while it is open, so they land after it opens.
+            text: root.batteryPresent ? Math.round(root.batteryFraction * 100) + "%" : "—"
             color: root.bar.foreground
             font.family: root.bar.fontFamily
             font.pixelSize: Style.font.displayLarge

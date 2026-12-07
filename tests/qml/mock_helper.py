@@ -78,6 +78,11 @@ def profile_state_matches(expected):
 
 
 if operation in ("status", "status-live"):
+    # Once, as a firmware call that times out does.
+    if flags.get("fail-status"):
+        flags["fail-status"] = False
+        (root / "flags.json").write_text(json.dumps(flags))
+        sys.exit(1)
     output(status)
 elif operation == "sensors":
     output(
